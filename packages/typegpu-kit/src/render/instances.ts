@@ -466,6 +466,11 @@ export interface RendererOptions {
    * draws once.
    */
   readonly prepass?: boolean;
+  /**
+   * TODO: description
+   * @gpu
+   */
+  readonly order?: (row: number) => number;
 }
 
 /**

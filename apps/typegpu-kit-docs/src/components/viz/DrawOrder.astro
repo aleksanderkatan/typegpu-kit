@@ -1,0 +1,37 @@
+---
+import Choice from './Choice.astro';
+
+const orders = [
+  { value: 'unsorted', label: 'not sorted' },
+  { value: 'sorted', label: 'sorted back to front' },
+];
+---
+
+<figure class="viz" data-viz="draw-order">
+  <p class="viz-title">Seven glass panes in one draw</p>
+  <canvas aria-label="Seven coloured glass panes standing one behind another, seen from a camera that turns around them"></canvas>
+  <div class="viz-controls" data-pagefind-ignore>
+    <Choice name="order" label="order" options={orders} value="sorted" />
+    <button data-action="play">Pause</button>
+  </div>
+  <figcaption class="viz-caption">
+    <b class="viz-try">Try</b> Change the order option. Sorted back to front, the panes look right from every side. With sorting disabled, the far panes blend over the near ones from one side.
+  </figcaption>
+</figure>
+
+<script>
+  import { action, choice, each, live } from './figure.ts';
+  import type { Order } from './DrawOrder.scene.ts';
+
+  each('draw-order', (figure) => {
+    const order = choice<Order>(figure, 'order', (value) => {
+      shown.update((scene) => scene.order(value));
+    });
+    const shown = live(
+      figure,
+      () => import('./DrawOrder.scene.ts'),
+      () => ({ order: order.value }),
+      { animate: true, grade: 1, orbit: true, play: action(figure, 'play') },
+    );
+  });
+</script>

@@ -5,9 +5,12 @@ modules: [kit/instances]
 ---
 
 import ByDistance from '../../../components/viz/ByDistance.astro';
+import DrawOrder from '../../../components/viz/DrawOrder.astro';
 import Hidden from '../../../components/album/Hidden.astro';
 import Instances from '../../../components/viz/Instances.astro';
 import Rules from '../../../components/site/Rules.astro';
+
+<DrawOrder />
 
 Drawing each object separately spends CPU time on JavaScript calls, especially on phones. Store a transform and material per object in a set of **instances**. The set is a [table](/kit/table/) whose rows are meshes from a [mesh pool](/kit/mesh-pool/). Its renderer lights and draws the live rows with one draw per mesh. Adding instances increases data without increasing draws.
 
@@ -335,6 +338,12 @@ const blocks = solid.renderer();
 const drawn = [scene.add(blocks), scene.add(ghosts.renderer({ blend: 'translucent' }))];
 const casters = [light.shadow.add(blocks)];
 ```
+
+#### Back to front
+
+<DrawOrder />
+
+// TODO: docs
 
 #### Glass
 

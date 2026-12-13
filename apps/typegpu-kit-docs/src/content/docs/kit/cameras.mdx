@@ -312,6 +312,10 @@ A handler can't access a scene on another runtime. Write cumulative gesture valu
 
 `cameras.custom(root)` takes matrices you supply for a follow camera, a scripted shot or a repeatable benchmark view. Pass `write(view, projection)` a view matrix containing rotation and translation, such as one from `mat4.lookAt`, and a projection matrix. It derives the eye and screen axes and fills `cameras.current`. The orbit and flat cameras use this implementation.
 
+`rayOf`, `ray` and `rayAt` follow an off-axis perspective or a shifted orthographic projection, including shear. Put the shear in the projection matrix. Keep the view matrix rigid.
+
+Every camera's `inject()` fills `cameras.reversed`: `true` from a camera created with `reversed: true`, and `false` from the others, layered ones included. When you inject one camera inside another, the inner camera's value wins.
+
 ```ts twoslash
 import { tgpu } from 'typegpu';
 const root = await tgpu.init();
@@ -368,7 +372,7 @@ views.write(1, sun, mat4.ortho(-40, 40, -40, 40, 0, 200)); // far
 
 - **Snapping** A gap under 1e-5 snaps shut in any unit. That suits radians and scenes a few units to a few hundred across.
 - **Copies** `goal.target` is an array, so a goal copied with a spread shares its target.
-- **Projection** `lensOf`, `rayOf`, `ray` and `rayAt` assume a projection centred on the view axis.
+- **Projection** `lensOf` measures row lengths. They give the projection scales for a centred projection without shear.
 - **Flat rays** `rayOf` tells a flat camera from an orbit one by the matrix's last row, (0, 0, 0, 1) under an orthographic projection. A `custom` camera's rays follow the same test.
 - **Fixed struct** `Camera` is one fixed struct with no inverse view-projection. Put other values per view in a uniform of your own, split by how often they change.
 - **Other cameras** A camera implementing `CameraBase` works with every module that reads the camera in shaders. It needs no `project`, `ray` or `previous`, which belong to the kit's cameras. A fitted sun shadow's `eye` needs a `CpuView`, which has them. Without a temporal fill, `history.previously` reads the same camera uniform as current-frame code, so motion vectors omit camera motion.

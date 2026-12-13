@@ -1,4 +1,4 @@
-import { d, std, tgpu } from 'typegpu';
+import { d, tgpu } from 'typegpu';
 import { describe, expect, it } from 'vitest';
 import { cameras, frames, picker } from '../src/index.ts';
 import { recordingRoot } from '../src/testing.ts';
@@ -31,28 +31,11 @@ function setup(options: Partial<picker.Options> = {}) {
 }
 
 describe('picker', () => {
-  it('picks in one dispatch over every candidate, after writing the point and clearing the key', () => {
-    const { recording, root, hits } = setup();
+  it('picks in one dispatch a pass, at the second point, the latest size and the first span', () => {
+    let spans = 0;
+    const { recording, root, hits, size } = setup({ span: () => 70 + spans++ });
+    Object.assign(size, { width: 400, height: 200, pixelRatio: 2 });
     const writes = recording.log.writes.length;
-
-    const encoder = root.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    hits.pick(pass, 0.25, 0.25);
-    pass.end();
-    encoder.submit();
-
-    expect(recording.log.pipelines).toBe(1);
-    expect(recording.log.events.filter((event) => event === 'dispatch')).toHaveLength(1);
-    expect(recording.log.writes.slice(writes).map(({ size }) => size)).toEqual([24, 4]);
-
-    const pointer = recording.log.writes.at(-2)!;
-    expect([...new Float32Array(recording.bytes(pointer.buffer).slice().buffer)]).toEqual([
-      0.25, 0.25, 200, 100, 1, 0,
-    ]);
-  });
-
-  it('records one dispatch for two picks in a pass, at the second point', () => {
-    const { recording, root, hits } = setup();
 
     const encoder = root.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -61,33 +44,33 @@ describe('picker', () => {
     pass.end();
     encoder.submit();
 
+    expect(recording.log.pipelines).toBe(1);
     expect(recording.log.events.filter((event) => event === 'dispatch')).toHaveLength(1);
-    const pointer = recording.log.writes.at(-2)!;
-    expect([...new Float32Array(recording.bytes(pointer.buffer).slice().buffer)]).toEqual([
-      0.75, 0.5, 200, 100, 1, 0,
-    ]);
-  });
-
-  it('reads the pixel ratio of its size at each pick, and scales the reach by it', () => {
-    const { recording, root, hits, size } = setup();
-    const surface = Object.assign(size, { pixelRatio: 2 });
-    surface.width = 400;
-    surface.height = 200;
-
-    const encoder = root.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    hits.pick(pass, 0.25, 0.25);
-    pass.end();
-    encoder.submit();
-
-    const pointer = recording.log.writes.at(-2)!;
-    expect([...new Float32Array(recording.bytes(pointer.buffer).slice().buffer)]).toEqual([
-      0.25, 0.25, 400, 200, 2, 0,
-    ]);
+    expect(recording.log.writes.slice(writes).map((write) => write.size)).toEqual([24, 4, 24, 4]);
+    const pointer = recording.bytes(recording.log.writes.at(-2)!.buffer).slice().buffer;
+    expect([...new Float32Array(pointer, 0, 5)]).toEqual([0.75, 0.5, 400, 200, 2]);
+    expect(new Uint32Array(pointer)[5]).toBe(70);
 
     const kernel = recording.log.shaders.at(-1)!;
     expect(kernel).toMatch(/let at = \(\w+\.at \* \(\*pixels\)\);/);
     expect(kernel).toMatch(/if \(\(gap > \(\(\w+\.reach \* ratio\) \+ across\)\)\)/);
+  });
+
+  it('clears the key without a dispatch for an empty span, and keeps another within its slots', () => {
+    let span = 0;
+    const { recording, root, hits } = setup({ span: () => span });
+    const pass = root.createCommandEncoder().beginComputePass();
+    hits.pick(pass, 0, 0);
+    expect(recording.log.writes.at(-1)!.size).toBe(4);
+    expect(recording.log.events).not.toContain('dispatch');
+
+    const kept = [-1, 70.5, 101, NaN].map((given) => {
+      span = given;
+      hits.pick(root.createCommandEncoder().beginComputePass(), 0, 0);
+      const pointer = recording.bytes(recording.log.writes.at(-2)!.buffer).slice().buffer;
+      return new Uint32Array(pointer)[5];
+    });
+    expect(kept).toEqual([0, 70, 100, 0]);
   });
 
   it('creates nothing in a steady frame that picks and reads', () => {
@@ -177,47 +160,6 @@ describe('picker', () => {
 
     await root.pipe(hits.inject()).createComputePipeline({ compute: mark }).initAsync();
     expect(recording.log.shaders.at(-1)).toMatch(/var<storage, read> \w+: u32/);
-  });
-
-  it('keeps the candidate its rank puts first, in the rank above the index', async () => {
-    const { recording, hits } = setup({ rank: picker.byEye });
-    await hits.initAsync();
-
-    const wgsl = recording.log.shaders.at(-1)!;
-    expect(wgsl).toContain('atomicMin');
-    expect(wgsl).toContain('fn byEye');
-    expect(wgsl).not.toContain('fn byPointer');
-  });
-
-  it('switches rankings through a uniform its rank reads, without a new pipeline', async () => {
-    const recording = recordingRoot();
-    const { root } = recording;
-    const size = { width: 200, height: 100 };
-    const view = cameras.orbit(root, { size, target: [0, 0, 0], distance: 5 });
-    const eye = root.createUniform(d.u32);
-    const hits = picker.create(root, view, {
-      capacity: 100,
-      size,
-      position,
-      rank: (candidate) => {
-        'use gpu';
-        return std.select(picker.byPointer(candidate), picker.byEye(candidate), eye.$ === 1);
-      },
-    });
-    await hits.initAsync();
-    const pipelines = recording.log.pipelines;
-
-    eye.write(1);
-    const encoder = root.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    hits.pick(pass, 0.25, 0.25);
-    pass.end();
-    encoder.submit();
-
-    expect(recording.log.pipelines).toBe(pipelines);
-    const wgsl = recording.log.shaders.at(-1)!;
-    expect(wgsl).toContain('fn byPointer');
-    expect(wgsl).toContain('fn byEye');
   });
 
   it('refuses a capacity it cannot index', () => {

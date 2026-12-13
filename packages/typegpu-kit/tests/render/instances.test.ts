@@ -264,7 +264,7 @@ describe('instances', () => {
     expect(listed()).toBe(true);
   });
 
-  it('draws each mesh with instances directly, through one pipeline, with no device feature', () => {
+  it('draws each mesh with instances directly, binding one pipeline once, with no device feature', () => {
     const { root, log } = recordingRoot();
     const { pool, box, plane, view, light } = scene(root);
     const things = instances.create(root, pool, { capacity: 16 });
@@ -287,18 +287,21 @@ describe('instances', () => {
         drawn.draw(pass);
         pass.end();
       });
-      return calls.slice(from).filter(([name]) => String(name).startsWith('draw'));
+      return calls.slice(from);
     };
+    const bound = ['setPipeline', 'setBindGroup', 'setIndexBuffer'];
 
     // Each mesh's rows follow the pool's 4 starts, the box's first.
-    expect(record()).toEqual([
+    const both = record();
+    expect(both.map(([name]) => name)).toEqual([...bound, 'drawIndexed', 'drawIndexed']);
+    expect(both.slice(3)).toEqual([
       ['drawIndexed', box.indexCount, 3, box.firstIndex, box.baseVertex, 4],
       ['drawIndexed', plane.indexCount, 1, plane.firstIndex, plane.baseVertex, 7],
     ]);
     expect(log.pipelines - before).toBe(1);
 
     things.remove(flat);
-    expect(record()).toEqual([
+    expect(record().slice(3)).toEqual([
       ['drawIndexed', box.indexCount, 3, box.firstIndex, box.baseVertex, 4],
     ]);
     expect(warn).not.toHaveBeenCalled();
@@ -349,41 +352,6 @@ describe('instances', () => {
     // Five words a record: index count, instance count, first index, base vertex, first instance
     expect(draws(both)).toBe(2);
     expect([records[box.index * 5], records[box.index * 5 + 1]]).toEqual([box.indexCount, 2]);
-  });
-
-  it('sets the pipeline, its groups and the indices once for a run of meshes that share them', () => {
-    const { root, log } = recordingRoot({ features: FIRST_INSTANCE });
-    const { pool, box, plane, view, light } = scene(root);
-    const things = instances.create(root, pool, { capacity: 1024 });
-    const drawn = hdr(root, view).add(things.renderer().pipe(light.inject()));
-    things.add(box);
-    things.add(plane);
-
-    const { calls } = watch(root);
-    framesOf(
-      root,
-      log,
-    )((frame) => {
-      things.flush();
-
-      const pass = frame.encoder.beginRenderPass({
-        colorAttachments: { view: {} as GPUTextureView },
-      });
-      drawn.draw(pass);
-      pass.end();
-    });
-
-    const counts = Object.fromEntries(PASS_CALLS.map((name) => [name, 0]));
-    for (const [name] of calls) counts[name as string] += 1;
-
-    // The shapes share a look and read no textures, so both draw through one bound pipeline.
-    expect(counts).toEqual({
-      setPipeline: 1,
-      setBindGroup: 1,
-      setIndexBuffer: 1,
-      drawIndexed: 2,
-      drawIndexedIndirect: 0,
-    });
   });
 
   it("binds the same objects every frame, making none, until a mesh's textures arrive", async () => {
@@ -593,7 +561,7 @@ describe('instances', () => {
 
   // One group leaves none for the mesh's, as layers and a shared group do for a textured mesh.
   it.each([
-    { through: 'one pipeline, binding each mesh', maxBindGroups: 4, colored: 1, meshGroups: 2 },
+    { through: 'one pipeline, binding each mesh', maxBindGroups: 4, colored: 1, meshGroups: 3 },
     {
       through: 'a pipeline per mesh with no group left',
       maxBindGroups: 1,
@@ -606,13 +574,15 @@ describe('instances', () => {
     const things = instances.create(root, pool, { capacity: 1024 });
     const renderer = things.renderer({ blend: 'translucent', cull: true }).pipe(light.inject());
     const ghosts = hdr(root, view).add(renderer);
-    things.add(box);
-    things.add(plane);
-
+    const grouped = vi.spyOn(root, 'createBindGroup');
     const before = log.pipelines;
     await ghosts.initAsync();
     // The colour pipelines and the culling's two kernels.
     expect(log.pipelines - before).toBe(each.colored + 2);
+    // The meshes in the pool bind ahead, and a later one at its first draw
+    expect(grouped).toHaveBeenCalledTimes(each.meshGroups && 2);
+    const late = pool.add({ meshes: [part([1, 1, 1, 1])], images: [] });
+    for (const mesh of [box, plane, late]) things.add(mesh);
 
     const { calls } = watch(root);
     framesOf(
@@ -630,8 +600,9 @@ describe('instances', () => {
       pass.end();
     });
     const draws = calls.filter(([name]) => name === 'drawIndexedIndirect');
-    expect(draws).toHaveLength(2);
-    expect(log.pipelines - before).toBe(each.colored + 2);
+    expect(draws).toHaveLength(3);
+    expect(log.pipelines - before).toBe(each.meshGroups ? 3 : 5);
+    expect(grouped).toHaveBeenCalledTimes(each.meshGroups);
     // Group 0 is the pipeline's own; each draw binds its mesh's group after it.
     const meshGroups = calls.filter(([name, index]) => name === 'setBindGroup' && index === 1);
     expect(new Set(meshGroups.map((call) => call[2])).size).toBe(each.meshGroups);
@@ -1573,6 +1544,12 @@ describe('kinds', () => {
     const sampled = log.shaders.length;
     await drawn(Lace, {}, 4);
     expect(log.shaders.slice(sampled).some((code) => code.includes('fwidth'))).toBe(true);
+
+    // A mesh's mask cuts a surface too, in the prepass alone where there is one
+    const { material, ...triangle } = part([1, 1, 1, 1]);
+    pool.add({ meshes: [{ ...triangle, material: { ...material, alpha: 'mask' } }], images: [] });
+    expect((await drawn(Whole)).discards).toEqual([false, true]);
+    expect((await drawn(Whole, { prepass: true })).discards).toEqual([false, false, false, true]);
   });
 
   it('cover a prepass by their coverage, without texturing a material', async () => {

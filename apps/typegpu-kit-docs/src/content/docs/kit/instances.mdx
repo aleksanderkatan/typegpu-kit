@@ -236,6 +236,8 @@ scene.record(frame, drawn);
 
 Culling reads draw counts written by GPU kernels and uses indirect draws. Request `indirect-first-instance` with `tgpu.init({ device: { optionalFeatures: ['indirect-first-instance'] } })` to share pipelines across meshes without a group per mesh. Without the feature, each indirect draw binds a group that holds its mesh, and its pipeline reads the mesh from there. Where a pipeline has no bind group to spare, each mesh gets a pipeline with its mesh compiled in.
 
+`initAsync` prepares these groups for meshes already in the pool. A later mesh gets its group on its first indirect draw. A direct renderer needs these groups only when you record a bundle.
+
 <Rules>
 
 - **The test** Test each row with the sphere around its mesh box, scaled and transformed by the row. Model meshes and held items each use their own boxes.
@@ -414,7 +416,7 @@ All functions are optional. The `instance` parameter is the whole row. `material
 - **Shadow vertices** With `deform`, the shadow pass reads 20 bytes per vertex rather than 12, or 28 rather than 20 with a pose. Set `deformShadow: false` for deformations too small to see in shadows, such as tail motion.
 - **Culling** A culling renderer of a kind with a `deform` needs `bounds`.
 - **Material or surface** Supply either `material` or `surface`. A custom surface shades at mesh depth and writes its supplied point depth to shadows.
-- **Coverage** `coverage` runs before `material` or `surface` and reads no material, so it samples only what it reads itself. With multisampling, it selects the share of samples covered. Without multisampling, pixels below half coverage are left out. Blended renderers scale opacity by it. A kind without `coverage` keeps early depth testing, so each mesh draws once and hidden pixels go unshaded.
+- **Coverage** `coverage` runs before `material` or `surface` and reads no material, so it samples only what it reads itself. With multisampling, it selects the share of samples covered. Without multisampling, pixels below half coverage are left out. Blended renderers scale opacity by it. An unmasked kind without `coverage` keeps early depth testing, so each mesh draws once and hidden pixels go unshaded.
 - **Prepass** Give `prepass: true` to an opaque renderer whose meshes overlap and run a heavy `material` or `surface`, such as a forest of impostor cards. The renderer first draws depth using `coverage`, any mesh masks and any fade. The colour draw then shades where depth matches. It costs a second pass over the vertices and needs a description with depth.
 - **Pipelines** Each kind compiles a colour pipeline per pass description and a depth pipeline for shadows. Put per-instance differences in row fields to avoid extra pipelines.
 - **Parameter types** A parameter typed `Instances` takes a set of any kind. `Instances<typeof Fish>` takes a set of that kind, with its fields. Only `create` given `kind: Fish` returns one. Only `define` given `transform: 'device'` returns a kind whose transform kernels write, even with explicit type arguments.
@@ -671,7 +673,7 @@ const Painted = instances.define('Painted', {
 - **Blend constant** Render bundles cannot set a blend constant. For a `transmit` renderer in a bundle, set it on the enclosing pass with `pass.setBlendConstant([...transmit, 1])`.
 - **Bundles** A bundle draws the meshes that had instances when it was recorded. Record it again after a mesh without instances gains one, and once a model's `ready` resolves.
 - **Back faces** Back-face lighting uses the interpolated normal relative to the eye. A front face can therefore receive back lighting near an edge where that normal turns away.
-- **Masks** A kind with a `surface` ignores the mesh masks, except in a depth prepass. Its `surface` decides what it covers.
+- **Masks** Mesh masks apply to custom surfaces in colour, depth and shadow passes. With a prepass, only the prepass tests the mask for colour.
 - **Deform** `deform` can't bend the normal or move the uv.
 - **Facing** Straight-up and straight-down directions leave the yaw of `instances.toward` dependent on the GPU's `atan2(0, 0)` result. Rotate models that do not face +z when reading them with [`rotation`](/kit/gltf/#a-model-that-faces-another-way).
 

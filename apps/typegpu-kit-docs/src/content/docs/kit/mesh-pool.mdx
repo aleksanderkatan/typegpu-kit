@@ -115,7 +115,7 @@ things.add(painted);
 
 - Fields accept 32-bit scalars or vectors, including `d.f32`, `d.u32`, `d.i32` and `d.vec2f` through `d.vec4i`. Supply components in vertex order as `Float32Array`, `Uint32Array` or `Int32Array` matching the field type.
 - Shape extras and omitted fields default to zero. Undeclared extras are dropped with one warning per field, naming the declaration needed to keep it.
-- In a shader created from `root.pipe(pool.inject())`, `pool.extra.color(i)` reads the vertex indexed as `vertexAt` does. Use [`carry`](/kit/instances/#carried-from-each-vertex) to pass it to fragments.
+- `pool.extra.color(i)` reads vertex `i` from its own pool. You can read extras from two pools in one shader without piping either fill. Use [`carry`](/kit/instances/#carried-from-each-vertex) to pass it to fragments.
 
 ## Textures
 

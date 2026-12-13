@@ -82,7 +82,11 @@ async function setup(
 it('finds the candidate nearest the point within reach, and nothing out of reach', async () => {
   const a = [3, 0, 0] as const;
   const b = [5, 0, 0] as const;
-  const { root, pickAt, pixelOf } = await setup({ 3: a, 150: b, 7: [0, 0, 0] });
+  const past = [-5, 0, 0] as const;
+  const { root, pickAt, pixelOf } = await setup(
+    { 3: a, 150: b, 7: [0, 0, 0], 151: past },
+    { span: () => 151 },
+  );
 
   const [ax, ay] = pixelOf(a);
   const [bx] = pixelOf(b);
@@ -93,6 +97,8 @@ it('finds the candidate nearest the point within reach, and nothing out of reach
   const [cx, cy] = pixelOf([0, 0, 0]);
   expect(cx + 24).toBeLessThan(ax);
   expect(await pickAt(cx - 8, cy)).toBe(picker.none);
+  // Past the span, though its last workgroup runs for 151
+  expect(await pickAt(...pixelOf(past))).toBe(picker.none);
   root.destroy();
 });
 
@@ -190,51 +196,34 @@ it('switches between rankings through a uniform its rank reads, without a new pi
   root.destroy();
 });
 
-it('brings what it found to the CPU through its readback', async () => {
-  const { root, hits, fractionOf } = await setup({ 42: [-1, 0.5, 0] }, { hz: 120 });
-  const [x, y] = fractionOf([-1, 0.5, 0]);
+it.each([undefined, 120])(
+  'brings a hover’s picks to the CPU at hz %s, or a tap’s once',
+  async (hz) => {
+    const { root, hits, fractionOf } = await setup({ 42: [-1, 0.5, 0] }, hz ? { hz } : {});
+    let tap: readonly [number, number] | undefined;
 
-  const loop = frames.create(root, (frame) => {
-    const pass = frame.encoder.beginComputePass();
-    hits.pick(pass, x, y);
-    pass.end();
-    hits.result.capture(frame);
-  });
+    const loop = frames.create(root, (frame) => {
+      const pass = frame.encoder.beginComputePass();
+      if (tap) hits.pick(pass, ...tap);
+      pass.end();
+      hits.result.capture(frame);
+      tap = undefined;
+    });
 
-  for (let i = 0; i < 20 && hits.result.latest === undefined; i++) {
-    loop.run(i / 60);
-    await root.device.queue.onSubmittedWorkDone();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+    const taken: (number | null)[] = [];
+    for (let i = 0; i < 20; i++) {
+      if (hz || i === 2) tap = fractionOf([-1, 0.5, 0]);
+      loop.run(i / 60);
+      await root.device.queue.onSubmittedWorkDone();
+      await new Promise((resolve) => setTimeout(resolve, 5));
 
-  expect(hits.result.latest).toBe(42);
-  root.destroy();
-});
+      const found = hits.result.take();
+      if (found !== undefined) taken.push(found);
+    }
 
-it('brings a tap’s pick to the CPU without hz, once', async () => {
-  const { root, hits, fractionOf } = await setup({ 42: [-1, 0.5, 0] });
-  let tap: readonly [number, number] | undefined;
-
-  const loop = frames.create(root, (frame) => {
-    const pass = frame.encoder.beginComputePass();
-    if (tap) hits.pick(pass, ...tap);
-    pass.end();
-    hits.result.capture(frame);
-    tap = undefined;
-  });
-
-  const taken: (number | null)[] = [];
-  for (let i = 0; i < 20; i++) {
-    if (i === 2) tap = fractionOf([-1, 0.5, 0]);
-    loop.run(i / 60);
-    await root.device.queue.onSubmittedWorkDone();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-
-    const found = hits.result.take();
-    if (found !== undefined) taken.push(found);
-  }
-
-  expect(taken).toEqual([42]);
-  expect(hits.result.latestFrame).toBe(2);
-  root.destroy();
-});
+    expect(taken).toEqual(hz ? taken.map(() => 42) : [42]);
+    if (hz) expect(taken.length).toBeGreaterThan(1);
+    else expect(hits.result.latestFrame).toBe(2);
+    root.destroy();
+  },
+);

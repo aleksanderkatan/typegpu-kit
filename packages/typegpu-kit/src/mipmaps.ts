@@ -42,6 +42,12 @@ export interface Options {
   /** Combines a 2×2 block of the level above into one texel. @gpu */
   combine: Combine;
   /**
+   * `'conservative'` also combines the last row and column of an odd side. `combine` must give
+   * the same result in any order or grouping and with repeats, as `smallest` and `largest` do, so
+   * `mean` throws. Default 2×2 blocks, which leave them out.
+   */
+  coverage?: 'conservative';
+  /**
    * Fills level 0 from this texture's 2×2 blocks too, such as the depth a pyramid of farthest
    * depths starts from. It has as many array layers, and blocks past its edge repeat its last
    * texels. Default leaving level 0 to you.
@@ -73,7 +79,7 @@ function sampled(from: TgpuTexture, what: string) {
 
 /**
  * Creates what fills a texture's mip levels, every array layer of each, from the level above. A
- * level of odd size leaves the last texels of the one above out.
+ * level of odd size leaves the last texels of the one above out, unless `coverage` is set.
  *
  * @owns a pipeline, a bind group per level: the kernel or the draw that fills a level, and the
  * views each level reads and writes
@@ -87,6 +93,12 @@ export function create(
   options: Options,
 ): Mipmaps {
   const { combine, source } = options;
+  const conservative = options.coverage === 'conservative';
+  if (conservative && combine === mean) {
+    throw new Error(
+      'Conservative coverage repeats texels, which `mipmaps.mean` would weigh twice. Combine with `mipmaps.smallest`, `mipmaps.largest` or the like.',
+    );
+  }
   const read = tgpu.bindGroupLayout({
     above: { texture: d.texture2dArray(d.f32), sampleType: 'unfilterable-float' },
   });
@@ -95,21 +107,36 @@ export function create(
       above: from.createView(d.texture2dArray(d.f32), {
         ...view,
         sampleType: 'unfilterable-float',
-        // A depth-stencil format binds its depth alone
-        ...(from.props.format.includes('stencil') && { aspect: 'depth-only' as const }),
+        // A depth-stencil format binds its depth alone, in the format of that aspect
+        ...(from.props.format.includes('stencil') && {
+          aspect: 'depth-only' as const,
+          format: from.props.format === 'depth24plus-stencil8' ? 'depth24plus' : 'depth32float',
+        }),
       }),
     });
-  const block = (texel: d.v2u, layer: number) => {
+  const at = (x: number, y: number, layer: number) => {
     'use gpu';
     const last = d.vec2i(std.textureDimensions(read.$.above)) - 1;
-    const near = std.min(d.vec2i(texel) * 2, last);
-    const far = std.min(d.vec2i(texel) * 2 + 1, last);
-    return combine(
-      std.textureLoad(read.$.above, near, layer, 0),
-      std.textureLoad(read.$.above, d.vec2i(far.x, near.y), layer, 0),
-      std.textureLoad(read.$.above, d.vec2i(near.x, far.y), layer, 0),
-      std.textureLoad(read.$.above, far, layer, 0),
+    return std.textureLoad(read.$.above, std.min(d.vec2i(x, y), last), layer, 0);
+  };
+  const block = (texel: d.v2u, layer: number) => {
+    'use gpu';
+    const x = d.i32(texel.x) * 2;
+    const y = d.i32(texel.y) * 2;
+    let kept = combine(
+      at(x, y, layer),
+      at(x + 1, y, layer),
+      at(x, y + 1, layer),
+      at(x + 1, y + 1, layer),
     );
+    if (conservative) {
+      // Over an odd side a texel covers three, so add the third column, row and corner
+      const odd = std.textureDimensions(read.$.above) % 2;
+      if (odd.x === 1) kept = combine(kept, at(x + 2, y, layer), at(x + 2, y + 1, layer), kept);
+      if (odd.y === 1) kept = combine(kept, at(x, y + 2, layer), at(x + 1, y + 2, layer), kept);
+      if (odd.x + odd.y === 2) kept = combine(kept, at(x + 2, y + 2, layer), kept, kept);
+    }
+    return kept;
   };
   const filling = fill(root, texture, block);
   // Level k reads level k - 1, and level 0 reads `source`
@@ -124,6 +151,10 @@ export function create(
           throw new Error(
             `The mipmaps source has ${count} array layers. It must match the destination texture, which has ${layers}.`,
           );
+        }
+        const sides = [0, 1].map((i) => Math.max(1, (from.props.size[i] ?? 1) >> 1));
+        if (conservative && sides.some((side, i) => (target.props.size[i] ?? 1) < side)) {
+          throw new Error(`Conservative coverage needs a level 0 of at least ${sides.join('×')}.`);
         }
         steps.push({ level: 0, group: above(from) });
       }

@@ -404,13 +404,18 @@ describe('passes', () => {
     expect(seen.descriptor!.depthStencilAttachment?.stencilLoadOp).toBe('load');
   });
 
-  it('attaches a target marked `passes.depthTest` read-only, never clearing it', () => {
+  it('tests a target marked `passes.depthTest` read-only, never clearing or writing it', () => {
     const { root } = recordingRoot();
     const screen = targets.create(root, size, {
       hdr: { format: 'rgba16float' },
       depth: { format: 'depth24plus-stencil8', sampled: true },
     });
-    const pass = passes.create(root, screen, { hdr: passes.color, depth: passes.depthTest });
+    const pass = passes.create(
+      root,
+      screen,
+      { hdr: passes.color, depth: passes.depthTest },
+      { depthCompare: 'greater' },
+    );
     const { encoder, seen } = watched();
 
     pass.begin(encoder);
@@ -425,20 +430,7 @@ describe('passes', () => {
     expect(() => pass.begin(encoder, { clear: ['hdr', 'depth'] })).toThrow(
       "tests against 'depth', which is marked `passes.depthTest`, and never clears it",
     );
-  });
 
-  it('builds pipelines that test a target marked `passes.depthTest` without writing it', () => {
-    const { root } = recordingRoot();
-    const screen = targets.create(root, size, {
-      hdr: { format: 'rgba16float' },
-      depth: { format: 'depth24plus-stencil8', sampled: true },
-    });
-    const pass = passes.create(
-      root,
-      screen,
-      { hdr: passes.color, depth: passes.depthTest },
-      { depthCompare: 'greater' },
-    );
     const drawing = { Vertex: Flat, at: flatAt, pixelOf: flatSurface, color: shaded };
 
     expect(stagesOf(pass, drawing).depthStencil).toEqual({
@@ -528,6 +520,12 @@ describe('passes', () => {
       },
     ]);
     expect(seen.descriptor!.depthStencilAttachment).toMatchObject({ depthStoreOp: 'discard' });
+
+    // A surface takes its new size as the pass acquires it
+    const surface = { ...size, format: 'rgba16float', view: () => (surface.width = 63) };
+    const resolve = { scene: surface as never };
+    const shown = passes.create(root, screen, { scene: passes.color }, { resolve });
+    expect(() => shown.begin({ encoder } as never)).toThrow('the resolve surface is 63×32');
   });
 
   it('keeps a multisampled target for a later pass only when it is not transient', () => {
@@ -588,6 +586,8 @@ describe('passes', () => {
       b: { format: 'rgba8unorm' },
       many: { format: 'rgba8unorm', samples: 4 },
       wide: { format: 'rgba16float', samples: 4 },
+      half: { format: 'rgba8unorm', scale: 0.5 },
+      depth: { format: 'depth24plus', scale: 0.5 },
     });
 
     expect(() => passes.create(root, screen, { a: passes.color, b: passes.color })).toThrow(
@@ -616,6 +616,14 @@ describe('passes', () => {
     expect(() =>
       passes.create(root, screen, { wide: passes.color }, { resolve: { wide: 'a' } }),
     ).toThrow("the resolve destination for 'wide' to have the same format");
+    for (const depth of [passes.depth, passes.depthTest] as const) {
+      expect(() => passes.create(root, screen, { a: passes.color, depth })).toThrow(
+        "attachments must match in size. 'a' is 64×32, 'depth' is 32×16.",
+      );
+    }
+    expect(() =>
+      passes.create(root, screen, { many: passes.color }, { resolve: { many: 'half' } }),
+    ).toThrow("'half' is 32×16");
     expect(() =>
       passes.output(d.vec2f, {
         vary: () => undefined,
@@ -1570,21 +1578,24 @@ describe('viewport', () => {
 
   it('refuses to begin into targets that no longer fit what they follow, naming `fit()`', () => {
     const { root, log } = recordingRoot();
-    const surface = { width: 64, height: 32 };
+    const surface = { width: 1, height: 1 };
     let resolution = 1;
     const screen = targets.create(
       root,
       surface,
-      { color: { format: 'rgba16float' } },
+      { color: { format: 'rgba16float' }, half: { format: 'rgba16float', scale: 0.5 } },
       { resolution: () => resolution },
     );
-    const into = passes.create(root, screen, { color: passes.color });
+    const into = passes.create(root, screen, { color: passes.color, half: shaded });
     const begin = (encoder = root.createCommandEncoder()) => into.begin(encoder).end();
 
     begin();
     surface.width = 128;
     expect(screen.fitted).toBe(false);
     expect(begin).toThrow('Call `fit()` on the set once a frame');
+    screen.fit();
+    expect(begin).toThrow("'half' is 64×1");
+    surface.width = 1;
     screen.fit();
     begin();
 

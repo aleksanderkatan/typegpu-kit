@@ -6,6 +6,7 @@
  * @binds 1 storage: a field of its kind's table, per half, as a table's getters bind
  * @binds 1 uniform: the mesh of an indirect draw, in the vertex stage, without
  * `indirect-first-instance`
+ * @binds 1 uniform: a masked or textured mesh's texture settings, in the fragment stage
  * @binds 1 storage: a renderer's vertex stage, where `filled` runs without culling, the live rows
  * per mesh or a culling renderer's visible rows
  * @binds 2 storage, 1 uniform: a culling renderer's marking kernel, where `place`, `visible` and
@@ -19,7 +20,7 @@
  * @owns a table, 2 buffers, culling buffers, culling pipelines, bind groups: the rows, the live
  * ones per mesh and, once a render bundle draws them, their draws; with culling, a uniform of how
  * many rows it lists from; without `indirect-first-instance`, a uniform and a bind group per mesh
- * with instances; and a culling renderer's 3 buffers and 2 kernels for each description it is
+ * drawn indirectly; and a culling renderer's 3 buffers and 2 kernels for each description it is
  * added to, 4 and 3 with `filled`, which own its pipelines, colour, with a depth pipeline before it
  * for a kind with a surface, or depth alone
  * @records what each description built of a renderer, in its pass; `flush()` once a frame, before
@@ -234,8 +235,8 @@ export interface KindOptions<H extends Props, D extends Props, M extends Moved> 
    * Replaces the mesh surface at each pixel, as an impostor does. `pixel.point` is the point on
    * the mesh and `base` its material. The colour pass shades the returned point at the mesh
    * depth. The shadow pass calls this after `deform` and writes the returned point depth, so
-   * shadows follow the shaded surface. A kind can supply either `material` or `surface`. Default
-   * none, which uses the mesh surface.
+   * shadows follow the shaded surface. Mesh masks apply in both passes. A kind can supply either
+   * `material` or `surface`. Default none, which uses the mesh surface.
    * @gpu
    */
   readonly surface?: (pixel: Pixel<InstanceOf<H, D, M>>, base: Material) => Shaded;
@@ -793,11 +794,14 @@ function shadersOf<I>(
     return positionAt(vertexIndex);
   };
 
-  /** Samples the colour texture once for the mask and the material, or gives white without one. */
+  /** Tests the mask and shares its colour sample with the material. */
   const colorOf = (corner: Corner) => {
     'use gpu';
     let sampled = d.vec4f(1);
     if (texturing.$ || cutting.$) sampled = colorAt(corner.uv, corner.uv1);
+    if (cutting.$) {
+      if (cutBelow(sampled.a, Row.opacity(corner.row))) std.discard();
+    }
     return sampled;
   };
 
@@ -909,11 +913,7 @@ function shadersOf<I>(
   const keptColor = (corner: Corner) => {
     'use gpu';
     handOver(corner);
-    const sampled = colorOf(corner);
-    if (cutting.$) {
-      if (cutBelow(sampled.a, Row.opacity(corner.row))) std.discard();
-    }
-    return sampled;
+    return colorOf(corner);
   };
 
   const shadedLit = (corner: Corner, point: Point, sampled: d.v4f, coverage: number) => {
@@ -1383,12 +1383,6 @@ function createSet<K extends SomeKind>(
     if (!isDrawn[mesh.index]) {
       isDrawn[mesh.index] = 1;
       drawn.push(mesh.index);
-      if (!firstInstance && !meshings[mesh.index]) {
-        const index = root.createBuffer(d.u32, mesh.index).$usage('uniform');
-        meshings[mesh.index] = root.createBindGroup(Meshing, {
-          mesh: index.$name(`${name}_mesh_${mesh.index}`),
-        });
-      }
       args[mesh.index * RECORD] = mesh.indexCount;
       args[mesh.index * RECORD + 2] = mesh.firstIndex;
       args[mesh.index * RECORD + 3] = mesh.baseVertex;
@@ -1533,6 +1527,13 @@ function createSet<K extends SomeKind>(
         }
       }
       const pipeline = meshed.get(key);
+      if (pipeline && !meshings[mesh]) {
+        const index = root.createBuffer(d.u32, mesh).$usage('uniform');
+        meshings[mesh] = root.createBindGroup(Meshing, {
+          mesh: index.$name(`${name}_mesh_${mesh}`),
+        });
+        root.unwrap(meshings[mesh]);
+      }
       if (pipeline) return pipeline;
       // A crowded look compiles each mesh's start into a pipeline of its own
       let alone = perMesh[mesh];
@@ -1702,7 +1703,7 @@ function createSet<K extends SomeKind>(
     const colorKey = (look: Look) => `${castKey(look)} ${reads(look)}`;
     const bindsTextures = (mesh: number) => reads(pool.meshes[mesh]);
     // Read colour textures in depth-only passes only for alpha masks
-    const castsMasked = (mesh: number) => !surfaced && masks(pool.meshes[mesh]);
+    const castsMasked = (mesh: number) => masks(pool.meshes[mesh]);
     const labelOf = (look: Look, what?: string) =>
       [name, what, look.doubleSided && 'two-sided', masks(look) && 'masked']
         .filter(Boolean)
@@ -1745,7 +1746,7 @@ function createSet<K extends SomeKind>(
       const castOf = byMesh(culling, castKey, (reading, look) => {
         const label = labelOf(look, 'cast');
         const primitive = primitiveOf(look);
-        // A surface reads the untextured factors here, and cuts its own coverage
+        // A caster reads only the colour alpha, leaving the surface material untextured
         if (surfaced) {
           return into.pipeline(
             {
@@ -1757,7 +1758,7 @@ function createSet<K extends SomeKind>(
               invariant: true,
               primitive,
             },
-            cfg.pipe(reading).with(texturing, false),
+            cfg.pipe(reading).with(texturing, false).with(cutting, masks(look)),
           );
         }
         if (masks(look) || shaders.cuts) {

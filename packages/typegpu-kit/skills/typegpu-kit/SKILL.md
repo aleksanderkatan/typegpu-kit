@@ -46,6 +46,7 @@ Look up each feature here before writing it. Each line names its modules and a f
   - Water: [fireworks/lake.ts](../../docs/examples/fireworks/lake.ts).
 - Things in the scene
   - Many models with per-object colour or state: `meshPool`, `instances` with a kind; [hex-isle/isle.ts](../../docs/examples/hex-isle/isle.ts).
+  - Per-vertex colours or other attributes: read `pool.extra` directly and pass them through `carry`; [extra vertex attributes](../../docs/kit/mesh-pool.md#extra-vertex-attributes).
   - An instance hidden: its kind's `visible` hook; freed: `remove`.
   - Meshes that grow, sway or topple: a kind's `deform`, with `bounds` when culling; [forest/trees.ts](../../docs/examples/forest/trees.ts).
   - Thousands of objects, most off screen: `renderer({ cull: true })`; [forest](../../docs/examples/forest/).
@@ -67,13 +68,15 @@ Look up each feature here before writing it. Each line names its modules and a f
   - A drawing that samples the scene depth it is tested against, such as shore foam, soft particles or fog volumes: `passes.depthTest`; [sampling the depth you test](../../docs/kit/passes.md#sampling-the-depth-you-test).
   - Buffers and textures of your own: [`bindings`](../../docs/kit/passes.md#buffers-and-textures-of-your-own), `images` and `targets`.
   - A texture baked from a function of position: `baker`.
-  - A texture's mip levels, or farthest depths for occlusion: `mipmaps`.
+  - A texture's mip levels: `mipmaps`.
+  - Nearest or farthest depths without missing an odd edge: `mipmaps.create` with `coverage: 'conservative'`, [odd sizes](../../docs/kit/mipmaps.md#odd-sizes).
   - A camera feed: `video`; [ember-mirror](../../docs/examples/ember-mirror/).
 - Input
   - Turn, pan and zoom: `cameras.orbit` and `web.orbitControls`, or `cameras.turn(goal, dx, dy)` and `cameras.pan(goal, dx, dy, { height })` from any drag.
   - Click or hover an object: `picker`; [dominoes/topple.ts](../../docs/examples/dominoes/topple.ts).
   - A pick by an object's real shape: a `picker` `rank` that tests `candidate.ray`; [exact shapes](../../docs/kit/picker.md#exact-shapes).
   - Everything inside a dragged box: `liveLists` with a region test as `alive`; [many at once](../../docs/kit/picker.md#many-at-once).
+  - Rays through an off-axis or sheared projection: `cameras.custom`, `view.rayAt` and `cameras.rayOf`; [custom cameras](../../docs/kit/cameras.md#a-camera-of-your-own).
   - The ground under the pointer: `web.pointer`, then `view.rayAt` and `cameras.hitHeight`.
   - DOM over a world point: `view.projectAt`, 0 to 1 across the surface, +y down, as `view.rayAt` takes.
 - Simulation

@@ -142,6 +142,8 @@ const hits = picker.create(root, view, {
 
 The picker kernel compiles these callbacks. They can read `cameras.current.$` and any instance's members, such as `stars.gpu.position`. Candidates in a table take its capacity, `alive` and span from `stars.live()`: `picker.create(root, view, { ...stars.live(), size, position })`.
 
+If you supply `span`, the first pick in a pass reads it once and keeps it between 0 and `capacity`. Only indices below that count reach `alive` and the other callbacks. A span of zero clears the result without a dispatch. Moving the point again in the same pass keeps the first span.
+
 ## Exact shapes
 
 A centre and a radius only approximate a tall or long candidate, and reach admits candidates the pointer is only near. A negative rank turns a candidate down, so `rank` can test the real shape against `candidate.ray`. Returning the distance along the ray also puts the nearest hit first. Here each wisp is a ball, picked only where the ray passes through it:

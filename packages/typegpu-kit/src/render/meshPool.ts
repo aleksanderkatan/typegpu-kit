@@ -259,10 +259,7 @@ export interface MeshPool<E extends Extras = {}> extends Disposable {
    * arrays disagree or encoded images other than HDR have no decoder.
    */
   add(model: ModelData<E>): Model;
-  /**
-   * Reads the attributes named in `extra` for pool vertex `i`. Create calling shaders from
-   * `root.pipe(pool.inject())`.
-   */
+  /** Reads this pool's extra attributes at vertex `i` without a pipeline fill. */
   readonly extra: ExtraReaders<E>;
   /** Fills mesh resources for pipelines created from the configuration you pipe it into. */
   inject(): Inject;
@@ -273,7 +270,7 @@ export interface MeshPool<E extends Extras = {}> extends Disposable {
   initAsync(): Promise<void>;
   /**
    * Returns the texture bind group for mesh `index`. Bind it in the pass before calling
-   * `materials.textured`.
+   * `materials.textured`. Untextured meshes and pending uploads share the fallback group.
    */
   texturesOf(index: number): TgpuBindGroup<(typeof layout)['entries']>;
   /** Destroys the buffers and textures. */
@@ -625,7 +622,7 @@ function extrasOf(root: TgpuRoot, extra: Extras, vertices: number) {
 
   const Extra = d.struct(extra);
   const data = root.createBuffer(d.arrayOf(Extra, vertices)).$usage('storage');
-  const read = tgpu.accessor(d.arrayOf(Extra), empty);
+  const read = tgpu.accessor(d.arrayOf(Extra), data.as('readonly'));
   const readerOf = (name: string) => {
     const reader = (i: number) => {
       'use gpu';
@@ -645,7 +642,6 @@ function extrasOf(root: TgpuRoot, extra: Extras, vertices: number) {
       offset: d.memoryLayoutOf(Extra, (vertex) => vertex[name]).offset / 4,
       components: layoutOf(extra[name]).components,
     })),
-    inject: ((cfg) => cfg.with(read, data.as('readonly'))) satisfies Inject,
   };
 }
 
@@ -774,7 +770,7 @@ export function create<E extends Extras = {}>(root: TgpuRoot, options: Options<E
     return influenceBinding;
   };
 
-  const filled: Inject = (cfg) => {
+  const inject: Inject = (cfg) => {
     const pool = cfg
       .with(positions, positionData.as('readonly'))
       .with(attributes, attributeData.as('readonly'))
@@ -784,7 +780,6 @@ export function create<E extends Extras = {}>(root: TgpuRoot, options: Options<E
       .with(keepsSecondSet, uvs1Data !== undefined);
     return uvs1Data ? pool.with(secondUvs, uvs1Data.as('readonly')) : pool;
   };
-  const inject: Inject = kept ? (cfg) => kept.inject(filled(cfg)) : filled;
 
   const anisotropy = Math.min(Math.max(Math.round(options.anisotropy ?? 1), 1), 16);
   const textures = createTextures(root, options.decode, anisotropy);
@@ -990,8 +985,8 @@ export function create<E extends Extras = {}>(root: TgpuRoot, options: Options<E
       return mesh;
     });
 
-    // A material that names no texture binds its group at once, so its model is ready at once
     const uploading = model.meshes.flatMap((each, i) => {
+      if (!added[i].textured) return [];
       const { textures: data, normalScale = 1, occlusionStrength = 1 } = each.material;
       const { alpha, alphaCutoff = 0.5 } = each.material;
       const index = added[i].index;

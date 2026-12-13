@@ -97,6 +97,8 @@ describe('meshPool', () => {
       emission: [0, 0, 0],
       opacity: 1,
     });
+    for (const index of [-1, 0.5, 2]) expect(() => pool.texturesOf(index)).toThrow('no mesh');
+    expect(pool.texturesOf(0)).toBe(pool.texturesOf(1));
     expect(log.pipelines).toBe(2);
     expect(log.events).toEqual([
       'begin-compute',
@@ -420,18 +422,23 @@ describe('meshPool', () => {
     expect(Object.keys(pool.extra)).toEqual(['tint', 'weight', 'layer']);
   });
 
-  it('reads an extra in a shader created from its inject', () => {
+  it('reads the extras of two pools in one shader, with neither piped in', () => {
     const { root, log } = recordingRoot();
-    const pool = meshPool.create(root, { capacity: 1, extra: { tint: d.vec4f } });
+    const [a, b] = [1, 2].map((vertices) =>
+      meshPool.create(root, { vertices, indices: 3, capacity: 1, extra: { tint: d.vec4f } }),
+    );
     const out = root.createBuffer(d.vec4f).$usage('storage').as('mutable');
     const compute = tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
-      out.$ = pool.extra.tint(d.u32(2));
+      out.$ = a.extra.tint(0) + b.extra.tint(0);
     });
 
-    root.pipe(pool.inject()).createComputePipeline({ compute }).dispatchWorkgroups(1);
-    expect(log.shaders.at(-1)).toMatch(/var<storage, read> \w+: array<\w+, 65536>;/);
-    expect(log.shaders.at(-1)).toMatch(/return \w+\[i\]\.tint;/);
+    root.createComputePipeline({ compute }).initSync();
+    for (const vertices of [1, 2]) {
+      expect(log.shaders.at(-1)).toMatch(
+        new RegExp(`var<storage, read> \\w+: array<\\w+, ${vertices}>;`),
+      );
+    }
   });
 
   it('throws for an extra of another type or length, naming what it reads', () => {
@@ -507,28 +514,7 @@ describe('meshPool', () => {
     expect(created).not.toHaveBeenCalled();
   });
 
-  it('decodes an image again for a later model when it failed', async () => {
-    const decode = vi.fn(async () => {
-      throw new Error('Not a PNG.');
-    });
-    vi.stubGlobal('createImageBitmap', decode);
-
-    const { root } = recordingRoot();
-    const pool = meshPool.create(root, { capacity: 64 });
-    const broken = { bytes: new Uint8Array([1, 2, 3]), mimeType: 'image/png' };
-    const textured = quad({ textures: { color: { image: 0 } } });
-
-    for (let i = 0; i < 2; i++) {
-      await expect(pool.add({ meshes: [textured], images: [broken] }).ready).rejects.toThrow(
-        'Not a PNG.',
-      );
-    }
-    expect(decode).toHaveBeenCalledTimes(2);
-
-    vi.unstubAllGlobals();
-  });
-
-  it('hands createImageBitmap the bytes where a Blob of them throws, as on React Native', async () => {
+  it('decodes an image again after it failed, from its bytes where a Blob throws, as on React Native', async () => {
     const decode = vi.fn(async (_source: unknown, _options?: ImageBitmapOptions) => {
       throw new Error('Not a PNG.');
     });

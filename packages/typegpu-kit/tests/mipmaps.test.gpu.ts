@@ -53,19 +53,25 @@ async function read(root: GpuRoot, texture: GPUTexture, layer: number): Promise<
   }));
 }
 
-/** The CPU's level below `above`, combining each 2×2 block with blocks past the edge clamped. */
+/**
+ * The CPU's level below `above`, combining each 2×2 block with blocks past the edge clamped, or
+ * with `odd` the 3 texels each covers along an odd side.
+ */
 function halve(
   above: Level,
   width: number,
   height: number,
   combine: (...texels: number[]) => number,
+  odd = false,
 ): Level {
   const at = (x: number, y: number) =>
     above.texels[Math.min(y, above.height - 1) * above.width + Math.min(x, above.width - 1)];
   const texels = Array.from({ length: width * height }, (_, i) => {
     const x = (i % width) * 2;
     const y = Math.floor(i / width) * 2;
-    return combine(at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1));
+    const columns = odd && above.width % 2 ? [x, x + 1, x + 2] : [x, x + 1];
+    const rows = odd && above.height % 2 ? [y, y + 1, y + 2] : [y, y + 1];
+    return combine(...rows.flatMap((row) => columns.map((column) => at(column, row))));
   });
   return { width, height, texels };
 }
@@ -76,39 +82,43 @@ const pattern = (width: number, height: number, seed: number): Level => ({
   texels: Array.from({ length: width * height }, (_, i) => ((i * 37 + seed) % 23) * 4),
 });
 
-it('fills farthest depths from a source, and after a resize through the same pipeline', async () => {
-  const root = await gpuRoot();
-  const made = vi.spyOn(root.device, 'createComputePipeline');
-  let farthest: mipmaps.Mipmaps | undefined;
-  for (const [depth, size, levels] of [
-    [pattern(13, 9, 5), 8, 4],
-    [pattern(21, 30, 2), 16, 5],
-  ] as const) {
-    const source = root
-      .createTexture({ size: [depth.width, depth.height], format: 'r32float' })
-      .$usage('sampled');
-    write(root, root.unwrap(source), 0, depth);
-    const pyramid = root
-      .createTexture({ size: [size, size], format: 'r32float', mipLevelCount: levels })
-      .$usage('sampled', 'storage');
-    farthest = farthest
-      ? farthest.of(pyramid, source)
-      : mipmaps.create(root, pyramid, { combine: mipmaps.largest, source });
+it.each([false, true])(
+  'fills farthest depths after a resize too, conservative %s',
+  async (conservative) => {
+    const root = await gpuRoot();
+    const made = vi.spyOn(root.device, 'createComputePipeline');
+    const coverage = conservative ? ({ coverage: 'conservative' } as const) : {};
+    let farthest: mipmaps.Mipmaps | undefined;
+    for (const [depth, size, levels] of [
+      [pattern(13, 9, 5), 8, 4],
+      [pattern(21, 30, 2), 15, 4],
+    ] as const) {
+      const source = root
+        .createTexture({ size: [depth.width, depth.height], format: 'r32float' })
+        .$usage('sampled');
+      write(root, root.unwrap(source), 0, depth);
+      const pyramid = root
+        .createTexture({ size: [size, size], format: 'r32float', mipLevelCount: levels })
+        .$usage('sampled', 'storage');
+      farthest = farthest
+        ? farthest.of(pyramid, source)
+        : mipmaps.create(root, pyramid, { combine: mipmaps.largest, source, ...coverage });
 
-    const encoder = root.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    farthest.record(pass);
-    pass.end();
-    encoder.submit();
+      const encoder = root.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      farthest.record(pass);
+      pass.end();
+      encoder.submit();
 
-    let above: Level = depth;
-    for (const level of await read(root, root.unwrap(pyramid), 0)) {
-      above = halve(above, level.width, level.height, Math.max);
-      expect(level).toEqual(above);
+      let above: Level = depth;
+      for (const level of await read(root, root.unwrap(pyramid), 0)) {
+        above = halve(above, level.width, level.height, Math.max, conservative);
+        expect(level).toEqual(above);
+      }
     }
-  }
-  expect(made).toHaveBeenCalledOnce();
-});
+    expect(made).toHaveBeenCalledOnce();
+  },
+);
 
 it('averages every layer below level 0 in render passes', async () => {
   const root = await gpuRoot();
@@ -131,4 +141,28 @@ it('averages every layer below level 0 in render passes', async () => {
       expect(level).toEqual(above);
     }
   }
+});
+
+it('reads the depth of a depth-stencil source', async () => {
+  const root = await gpuRoot();
+  const format = 'depth24plus-stencil8';
+  const source = root.createTexture({ size: [4, 4], format }).$usage('render', 'sampled');
+  const texture = root
+    .createTexture({ size: [2, 2], format: 'r32float' })
+    .$usage('storage', 'sampled');
+  const encoder = root.createCommandEncoder();
+  const depthStencilAttachment = {
+    view: source.createView('render'),
+    depthClearValue: 0.75,
+    depthLoadOp: 'clear',
+    depthStoreOp: 'store',
+    stencilLoadOp: 'clear',
+    stencilStoreOp: 'store',
+  } as const;
+  encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment }).end();
+  mipmaps.create(root, texture, { source, combine: mipmaps.largest }).record(encoder);
+  encoder.submit();
+
+  const [level] = await read(root, root.unwrap(texture), 0);
+  for (const depth of level.texels) expect(depth).toBeCloseTo(0.75, 5);
 });

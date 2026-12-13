@@ -875,17 +875,34 @@ it('lights the back of a two-sided mesh from its own side, and casts only what a
   // Facing away from the eye and the sun, lit as if it faced them.
   things.add(twoSided!, { position: [1.5, 1.5, 1], scale: 0.25, rotation: [0, 1, 0, 0] });
 
-  const renderer = things.renderer().pipe(light.inject());
-  const cast = light.shadow.add(renderer);
-  const draw = drawer(root, [things], addedTo(root, orthographic(root), renderer), (frame) =>
-    light.shadow.record(frame.encoder, [cast]),
+  // The same square through a surface, above, and below it with a prepass
+  const Panel = instances.define('Panel', {
+    surface: (pixel, base) => {
+      'use gpu';
+      return instances.Shaded({ point: pixel.point, material: base });
+    },
+  });
+  const panels = [1.25, -1.25].map((y) => {
+    const set = instances.create(root, pool, { kind: Panel, capacity: 4 });
+    set.add(halved!, { position: [0, y, 0], scale: 0.5 });
+    return set;
+  });
+  const renderers = [things, ...panels].map((set) =>
+    set.renderer({ prepass: set === panels[1] }).pipe(light.inject()),
+  );
+  const casts = renderers.map((renderer) => light.shadow.add(renderer));
+  const added = addedTo(root, orthographic(root), ...renderers);
+  const draw = drawer(root, [things, ...panels], added, (frame) =>
+    light.shadow.record(frame.encoder, casts),
   );
 
   const lit = Math.round(Math.SQRT1_2 * 255);
   const at = await draw();
-  expect(at(-1.15, 0)[0]).toBe(0);
-  expect(Math.abs(at(-0.7, 0)[0] - lit)).toBeLessThanOrEqual(1);
-  expect(Math.abs(at(0.25, 0)[0] - lit)).toBeLessThanOrEqual(1);
+  for (const y of [0, 1.25, -1.25]) {
+    expect(at(-1.15, y)[0]).toBe(0);
+    expect(Math.abs(at(-0.7, y)[0] - lit)).toBeLessThanOrEqual(1);
+    expect(Math.abs(at(0.25, y)[0] - lit)).toBeLessThanOrEqual(1);
+  }
   expect(Math.abs(at(1.5, 1.5)[0] - lit)).toBeLessThanOrEqual(1);
 
   root.destroy();

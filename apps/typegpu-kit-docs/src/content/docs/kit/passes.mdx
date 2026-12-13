@@ -359,6 +359,8 @@ const id = passes.output(d.u32, {
 
 `passes.color` marks the target for each renderer's colour. `passes.depth` marks the depth target, and `passes.depthTest` a depth target that drawings [test without writing](#sampling-the-depth-you-test). A description allows at most one colour target and one depth target, and leaves unlisted targets untouched. A key the set lacks fails to type-check at the key. An output comes only from `passes.output` and has no members to read.
 
+All targets in one pass, including read-only depth and resolve destinations, need the same physical width and height. A lower `resolution` can still draw into a smaller region. The description checks texture sizes at creation and again when a pass begins. It checks a resolve surface after acquiring its view.
+
 ## What each target gets
 
 `scene.without('id')` omits the `id` output and its varyings for drawings that can't supply it. `scene.instead({ motion: skyMotion })` writes an output of the drawing's own into that target. Both draw into the pass `scene.begin` starts:

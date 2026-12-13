@@ -69,4 +69,12 @@ it('names the property that keeps a texture or source out of a fill route', () =
   expect(() => levels.of(texture({ format: 'rgba8unorm' }))).toThrow(
     "format 'rgba16float' and must be created with 'storage' usage",
   );
+
+  const conservative = { coverage: 'conservative', source: texture({ size: [17, 8] }) } as const;
+  expect(() => mipmaps.create(root, texture({}), { combine, ...conservative })).toThrow(
+    '`mipmaps.mean` would weigh twice',
+  );
+  const farthest = { combine: mipmaps.largest, ...conservative };
+  expect(() => mipmaps.create(root, texture({}), farthest)).not.toThrow();
+  expect(() => mipmaps.create(root, texture({ size: [7, 4] }), farthest)).toThrow('at least 8×4');
 });

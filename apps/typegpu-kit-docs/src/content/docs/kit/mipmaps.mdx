@@ -45,6 +45,12 @@ frames.create(root, (frame) => {
 
 A function of your own can weigh the texels by their alpha, so empty texels around a cutout leave its colour alone.
 
+## Odd sizes
+
+By default, halving an odd side drops its last row or column. For an occlusion test this can hide a visible object. Set `coverage: 'conservative'` with `mipmaps.largest` or `mipmaps.smallest` to include every texel whose area overlaps the output texel. A function of your own works too if it gives the same result in any order or grouping and with repeated texels, such as one that keeps the smallest in red and the largest in green. `mipmaps.mean` throws.
+
+When 5 columns shrink to 2, the first result reads columns 0 through 2 and the second reads 2 through 4. The same rule applies to rows, so a 5×3 level gives two 3×3 blocks. With a separate `source`, give level 0 at least half its width and height, rounded down.
+
 ## Levels and passes
 
 Level 0 is yours to draw or write, and `record` fills level 1 and on from it. With `source`, `record` fills level 0 too, from that texture's blocks. A source larger than two texels per texel of level 0 leaves its far part out; one smaller repeats its last row and column.
@@ -56,4 +62,4 @@ Levels fill as a [baker](/kit/baker/)'s texture does: one dispatch per level for
 ## Limits
 
 - The texture and `source` are single-sampled 2D textures with `sampled` usage that hold floats, and `source` has the texture's array layers. A depth `source` reads its depth. `create` and `of` throw on another, naming the property.
-- A level of odd size leaves the last row or column of the level above out. Size the texture in powers of two for blocks that cover every texel.
+- A level of odd size leaves the last row or column of the level above out, unless you set [`coverage`](#odd-sizes).

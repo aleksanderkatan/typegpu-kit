@@ -70,8 +70,9 @@ export interface Options {
   /** Tests whether a candidate can be picked. Default every candidate can be picked. @gpu */
   readonly alive?: (i: number) => boolean;
   /**
-   * Returns the highest live slot plus one, read when `pick` records, such as a table's from
-   * `live()`. Skips the slots above it. Default `capacity`.
+   * Returns the highest live slot plus one, read at a pass's first pick, such as a table's from
+   * `live()`, and kept between 0 and `capacity`. No callback sees a slot above it. Default
+   * `capacity`.
    * @cpu
    */
   readonly span?: () => number;
@@ -143,6 +144,7 @@ const Pointer = d.struct({
   size: d.vec2f,
   /** Gives the number of pixels per screen point. */
   pixelRatio: d.f32,
+  span: d.u32,
 });
 
 /**
@@ -210,7 +212,7 @@ export function create(root: TgpuRoot, camera: cameras.CameraBase, options: Opti
   })(({ gid }) => {
     'use gpu';
     const i = gid.x;
-    if (i >= capacity) return;
+    if (i >= pointer.$.span) return;
     if (alive !== undefined && !alive(i)) return;
 
     const view = cameras.current.$;
@@ -263,9 +265,10 @@ export function create(root: TgpuRoot, camera: cameras.CameraBase, options: Opti
   const pointerGpu = root.unwrap(pointer.buffer);
   const reset = Uint32Array.of(none);
   const written = new Float32Array(d.sizeOf(Pointer) / 4);
-  // The pass holding the pending pick. Queue writes land before the submit, so a second pick into
-  // it moves the point of the one dispatch
-  let picking: TgpuComputePass | undefined;
+  const words = new Uint32Array(written.buffer);
+  // Each pass's span. Queue writes land before the submit, so a second pick into a pass moves the
+  // point of its one dispatch
+  const spans = new WeakMap<TgpuComputePass, number>();
 
   return {
     capacity,
@@ -278,6 +281,9 @@ export function create(root: TgpuRoot, camera: cameras.CameraBase, options: Opti
     initAsync: () => pipelines.compile([pickPipeline]),
 
     pick(pass, x, y) {
+      const previous = spans.get(pass);
+      words[5] = previous ?? Math.min(capacity, Math.max(0, span ? span() : capacity));
+      const count = words[5]; // whole, as the kernel reads it
       written[0] = x;
       written[1] = y;
       written[2] = size.width;
@@ -285,13 +291,13 @@ export function create(root: TgpuRoot, camera: cameras.CameraBase, options: Opti
       written[4] = size.pixelRatio ?? 1;
       queue.writeBuffer(pointerGpu, 0, written);
       queue.writeBuffer(keyGpu, 0, reset);
-      if (pass === picking) return;
-      picking = pass;
-      pass.setPipeline(pickPipeline);
-      pass.dispatchWorkgroups(Math.ceil((span ? span() : capacity) / WORKGROUP));
-
+      if (previous !== undefined) return;
+      spans.set(pass, count);
       // Tap picks request one copy. Hover picks use the readback rate
       if (hz === undefined) result.request();
+      if (count === 0) return;
+      pass.setPipeline(pickPipeline);
+      pass.dispatchWorkgroups(Math.ceil(count / WORKGROUP));
     },
 
     clear() {

@@ -1042,8 +1042,8 @@ interface Layout {
   readonly framed: boolean;
   /** Writes the drawn region into the `viewport` fill when it changed. */
   readonly place: () => void;
-  /** Reports whether a target set matches its source's size and resolution. */
-  readonly fitted?: () => boolean;
+  /** Throws unless a target set matches its source and its attachments match in size. */
+  readonly checkTargets?: () => void;
   readonly warming: Set<() => Promise<void>>;
   /** The `destroy` of each drawing added, to run when the description is destroyed. */
   readonly held: Set<() => void>;
@@ -1277,7 +1277,7 @@ function describe(
     }));
 
     // Acquiring a surface resolve view can commit a resize
-    if (layout.fitted?.() === false) throw unfitted();
+    layout.checkTargets?.();
     const deep = layout.depth;
     const stencil = deep?.format.includes('stencil');
     const depthStencilAttachment = deep && {
@@ -1592,8 +1592,9 @@ type Named<W, T> = [Exclude<keyof W, keyof T>] extends [never]
  * only each renderer's colour. With a target set, writes colour into the target marked `color`,
  * depth into the target marked `depth`, and other outputs into their named targets. Drawings test
  * a target marked `depthTest` without writing it, and can sample it meanwhile. Multisampled
- * targets resolve according to `resolve`. Targets with `layers` draw one pass per layer, and every
- * target the description draws into needs the same `layers`. `add` builds a renderer's drawing.
+ * targets resolve according to `resolve`. Every target and resolve destination needs the same size
+ * in pixels. Targets with `layers` draw one pass per layer, and every target needs the same
+ * `layers`. `add` builds a renderer's drawing.
  * `begin` starts a pass. `pipe` supplies fills such as a camera.
  *
  * @param screen the surface, or the targets, which give the formats; each one the description
@@ -1802,8 +1803,10 @@ export function create(
     ...entries.filter(([key, each]) => each !== color && key !== depthKey),
   ];
 
+  const attached: (string | Surface)[] = entries.map(([key]) => key);
   for (const [key, into] of Object.entries(resolve)) {
     if (into === undefined) continue;
+    attached.push(into);
     if (!ordered.some(([each]) => each === key)) {
       throw new Error(
         `passes.create cannot resolve '${key}' because it is not a colour target drawn by this description.`,
@@ -1824,6 +1827,27 @@ export function create(
       );
     }
   }
+
+  const sideOf = (into: string | Surface, side: 0 | 1) => {
+    if (typeof into === 'string') return screen.textures[into].props.size[side];
+    return side === 0 ? into.width : into.height;
+  };
+  // Runs at every `begin`, so it allocates only to throw
+  const checkSizes = (targets: readonly (string | Surface)[]) => {
+    for (const into of targets) {
+      const w = sideOf(into, 0);
+      const h = sideOf(into, 1);
+      const width = sideOf(targets[0], 0);
+      const height = sideOf(targets[0], 1);
+      if (w === width && h === height) continue;
+      const name = typeof into === 'string' ? `'${into}'` : 'the resolve surface';
+      throw new Error(
+        `passes: attachments must match in size. '${targets[0]}' is ${width}×${height}, ${name} is ${w}×${h}.`,
+      );
+    }
+  };
+  // A surface takes its size once the pass acquires it
+  checkSizes(attached.filter((into) => typeof into === 'string'));
 
   const resolverOf = (key: string) => {
     const into = resolve[key];
@@ -1875,7 +1899,10 @@ export function create(
         },
         { samples, colored: attachments.length > 0, layers },
       ),
-      fitted: () => screen.fitted,
+      checkTargets() {
+        if (!screen.fitted) throw unfitted();
+        checkSizes(attached);
+      },
       writes,
       attachments,
       depth:

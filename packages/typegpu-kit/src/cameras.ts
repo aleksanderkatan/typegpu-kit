@@ -5,8 +5,8 @@
  * keep the previous frame's view for code compiled with `history.previously`.
  *
  * @module
- * @injects hook `cameras.current`, for every shader that projects, and `cameras.reversed` from a
- * camera created with `reversed: true`
+ * @injects hook `cameras.current`, for every shader that projects, and `cameras.reversed`, the
+ * camera's depth convention
  * @binds 1 uniform: `cameras.current.$`, the camera's matrices
  * @binds 1 uniform: `cameras.current.$` reads the previous matrices in code compiled with `history.previously`
  * @binds 1 uniform: `cameras.layered`, every layer's view, beside the layer its description binds
@@ -17,7 +17,7 @@
  */
 
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { mat4, type Mat4Arg } from 'wgpu-matrix';
+import { mat4, vec3, type Mat4Arg } from 'wgpu-matrix';
 import * as clock from './clock.ts';
 import { temporal } from './history.ts';
 import { unfilled, type Inject } from './inject.ts';
@@ -61,9 +61,8 @@ export const toClip = (point: d.v3f) => {
 
 /**
  * Holds whether the camera's projection is reversed, with depth 1 at the near plane and 0 at the
- * far plane. The `inject()` of a camera created with `reversed: true` fills it, so code that reads
- * the depth the camera drew, through `farDepth` and `nearerDepth`, follows the camera. False
- * elsewhere.
+ * far plane. Every camera's `inject()` fills it, so code that reads the depth the camera drew,
+ * through `farDepth` and `nearerDepth`, follows the innermost camera. False elsewhere.
  */
 export const reversed = tgpu.slot(false);
 
@@ -121,31 +120,36 @@ const isPerspective = (view: Camera) => {
  * Returns the ray through `ndc`, with coordinates from -1 to 1 and +y up. Perspective rays start
  * at the eye. Orthographic rays, such as those from `cameras.flat`, are parallel and start at
  * their screen points at the depth of the eye. To go back to the screen, multiply a point on the
- * ray by `viewProjection` and divide by `w`.
+ * ray by `viewProjection` and divide by `w`. The projection may shift or shear the image.
  */
 export const rayOf = (view: Camera, ndc: d.v2f) => {
   'use gpu';
-  const at = ndc / lensOf(view);
-  const across = view.right * at.x + view.up * at.y;
+  // On the ray, clip x is ndc.x * w and clip y is ndc.y * w: a plane through it for each
+  const rows = std.transpose(view.viewProjection);
+  const a = rows.columns[0] - rows.columns[3] * ndc.x;
+  const b = rows.columns[1] - rows.columns[3] * ndc.y;
   const forward = forwardOf(view);
-  const perspective = isPerspective(view);
+  const line = std.cross(a.xyz, b.xyz);
+  const ahead = std.dot(line, forward);
+  // Where the ray crosses the plane through the eye that faces forward
+  const eye = d.vec4f(view.position, 1);
+  const across = std.cross(a.xyz * std.dot(b, eye) - b.xyz * std.dot(a, eye), forward) / ahead;
 
   return Ray({
-    origin: std.select(view.position + across, view.position, perspective),
-    direction: std.select(forward, std.normalize(forward + across), perspective),
+    origin: std.select(view.position + across, view.position, isPerspective(view)),
+    direction: std.normalize(line / ahead),
   });
 };
 
 /**
  * Returns the unit direction towards the viewer from a world point, for shading. Under perspective
  * projection, it points towards the eye. Under orthographic projection, such as a flat camera or
- * the sun, it points against the viewing direction.
+ * the sun, it points against the parallel rays of `rayOf`, sheared ones too.
  */
 export const towards = (view: Camera, point: d.v3f) => {
   'use gpu';
   if (isPerspective(view)) return std.normalize(view.position - point);
-  // Reversing the cross product gives the direction opposite to the view
-  return std.cross(view.right, view.up);
+  return rayOf(view, d.vec2f()).direction * -1;
 };
 
 const within = (plane: d.v4f, point: d.v4f, radius: number) => {
@@ -446,9 +450,6 @@ function ease<K extends PropertyKey>(
 const clipRow = (m: Float32Array, row: number, x: number, y: number, z: number) =>
   m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row];
 
-const scaleOf = (m: Float32Array, row: number) =>
-  Math.sqrt(m[row] * m[row] + m[4 + row] * m[4 + row] + m[8 + row] * m[8 + row]);
-
 /**
  * Creates a camera from view and projection matrices that you write. Use it for a follow camera, a
  * scripted camera or another rig. It fills `cameras.current` and holds zeros until the first `write`.
@@ -501,15 +502,19 @@ function lens(root: TgpuRoot, reversedDepth: boolean): CustomCamera & { settle()
   const position = bytes.subarray(16, 19);
   const right = bytes.subarray(20, 23);
   const up = bytes.subarray(24, 27);
-  const forward = new Float32Array(3);
   const next = new Float32Array(bytes.length);
+  // Scratch, so a ray allocates nothing
+  const forward = [0, 0, 0];
+  const line = [0, 0, 0];
+  const a = [0, 0, 0, 0];
+  const b = [0, 0, 0, 0];
 
   let written = false;
   // Avoid copying a still view once both uniforms match
   let settled = false;
 
-  const filled: Inject = (cfg) => cfg.with(current, temporal(uniform, previous));
-  const inject: Inject = reversedDepth ? (cfg) => filled(cfg).with(reversed, true) : filled;
+  const inject: Inject = (cfg) =>
+    cfg.with(current, temporal(uniform, previous)).with(reversed, reversedDepth);
   const settle = () => {
     if (settled) return;
     previous.buffer.write(bytes.buffer);
@@ -517,25 +522,23 @@ function lens(root: TgpuRoot, reversedDepth: boolean): CustomCamera & { settle()
   };
 
   const ray: CpuView['ray'] = (x, y, { origin, direction }) => {
-    const atX = x / scaleOf(viewProjection, 0);
-    const atY = y / scaleOf(viewProjection, 1);
-    const perspective =
-      viewProjection[3] !== 0 || viewProjection[7] !== 0 || viewProjection[11] !== 0;
-
-    forward[0] = up[1] * right[2] - up[2] * right[1];
-    forward[1] = up[2] * right[0] - up[0] * right[2];
-    forward[2] = up[0] * right[1] - up[1] * right[0];
-
-    let length = 0;
-    for (let i = 0; i < 3; i++) {
-      const across = right[i] * atX + up[i] * atY;
-      origin[i] = perspective ? position[i] : position[i] + across;
-      direction[i] = perspective ? forward[i] + across : forward[i];
-      length += direction[i] * direction[i];
+    // As `rayOf`
+    const m = viewProjection;
+    for (let i = 0; i < 4; i++) {
+      a[i] = m[i * 4] - x * m[i * 4 + 3];
+      b[i] = m[i * 4 + 1] - y * m[i * 4 + 3];
     }
+    vec3.cross(up, right, forward);
+    vec3.cross(a, b, line);
+    const ahead = vec3.dot(line, forward);
+    vec3.normalize(vec3.scale(line, 1 / ahead, line), direction);
+    vec3.copy(position, origin);
+    if (m[3] !== 0 || m[7] !== 0 || m[11] !== 0) return;
 
-    length = Math.sqrt(length);
-    for (let i = 0; i < 3; i++) direction[i] = direction[i] / length;
+    const atA = vec3.dot(a, position) + a[3];
+    const atB = vec3.dot(b, position) + b[3];
+    for (let i = 0; i < 3; i++) line[i] = a[i] * atB - b[i] * atA;
+    vec3.addScaled(origin, vec3.cross(line, forward, line), 1 / ahead, origin);
   };
 
   const project: CpuView['project'] = (point, out) => {
@@ -646,7 +649,7 @@ export function layered(root: TgpuRoot, count: number): LayeredCamera {
     return view;
   };
   // A plain function filling an accessor runs at resolution, as `byStage` does
-  const inject: Inject = (cfg) => cfg.with(current, checked);
+  const inject: Inject = (cfg) => cfg.with(current, checked).with(reversed, false);
 
   return {
     layers: count,

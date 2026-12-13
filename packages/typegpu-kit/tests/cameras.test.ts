@@ -339,26 +339,7 @@ describe('rays through the screen', () => {
     }
   });
 
-  it('are parallel from a flat camera, each from its point on the screen', () => {
-    const recording = recordingRoot();
-    const flat = cameras.flat(recording.root, { size, height: 10, center: [3, -1] });
-    const view = viewOf(recording, recording.root.unwrap(flat.uniform.buffer));
-
-    const forward = cameras.forwardOf(view);
-    near([...forward], [0, 0, -1]);
-
-    // 10 high and 20 wide, around (3, -1).
-    const lens = cameras.lensOf(view);
-    const projection = mat4.ortho(-7, 13, -6, 4, -1, 1);
-    near([...lens], [projection[0], projection[5]]);
-
-    const ray = cameras.rayOf(view, d.vec2f(ndc[0], ndc[1]));
-    near([...ray.direction], [0, 0, -1]);
-    for (const t of [0, 0.5])
-      near(screenOf(view, vec3.addScaled(ray.origin, ray.direction, t)), ndc);
-  });
-
-  it('are the same on the CPU as on the GPU, and project back to their point', () => {
+  it('match `rayOf` called in JS, and project back to their point, off axis and sheared too', () => {
     const recording = recordingRoot();
     const orbit = cameras.orbit(recording.root, {
       size,
@@ -368,17 +349,30 @@ describe('rays through the screen', () => {
       pitch: 0.7,
     });
     const flat = cameras.flat(recording.root, { size, height: 10, center: [3, -1] });
+    const eye = [3, 4, 5];
+    const sheared = [
+      mat4.frustum(-0.15, 0.25, -0.1, 0.2, 0.1, 100),
+      mat4.ortho(-7, 13, -6, 4, 0.1, 100),
+    ].map((projection) => {
+      projection.set([-0.03, 0, 0, 0.04], 1);
+      projection[8] += 0.02;
+      const camera = cameras.custom(recording.root);
+      camera.write(mat4.lookAt(eye, [0, 0, 0], [0, 1, 0]), projection);
+      return camera;
+    });
     const origin = [0, 0, 0];
     const direction = new Float32Array(3);
     const out = [0, 0, 0];
 
-    for (const lens of [orbit, flat]) {
+    for (const lens of [orbit, flat, ...sheared]) {
       const view = viewOf(recording, recording.root.unwrap(lens.uniform.buffer));
-      const gpu = cameras.rayOf(view, d.vec2f(ndc[0], ndc[1]));
+      const ray = cameras.rayOf(view, d.vec2f(ndc[0], ndc[1]));
 
       lens.ray(ndc[0], ndc[1], { origin, direction });
-      near(origin, [...gpu.origin]);
-      near([...direction], [...gpu.direction]);
+      near(origin, [...ray.origin]);
+      near([...direction], [...ray.direction]);
+      expect(vec3.length(direction)).toBeCloseTo(1, 5);
+      near([vec3.dot(vec3.subtract(origin, view.position), cameras.forwardOf(view))], [0]);
 
       expect(lens.project(vec3.addScaled(origin, direction, 0.5), out)).toBe(true);
       near(out.slice(0, 2), ndc);
@@ -725,16 +719,25 @@ describe('camera accessor', () => {
     return d.vec4f(1);
   });
 
-  it('reads the uniform of the camera injected into the pipeline', async () => {
-    const recording = recordingRoot();
-    const orbit = cameras.orbit(recording.root, { size, target: [0, 0, 0], distance: 1 });
+  it('reads the uniform and the depth convention of the innermost camera injected', () => {
+    const { root } = recordingRoot();
+    const outer = cameras.custom(root, { reversed: true });
+    const out = root.createMutable(d.f32);
+    const compute = tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      out.$ = cameras.nearerDepth()(cameras.current.$.position.z, 0.5);
+    });
 
-    await recording.root
-      .pipe(orbit.inject())
-      .createRenderPipeline({ vertex, fragment, targets: { format: 'rgba8unorm' } })
-      .initAsync();
-
-    expect(recording.log.shaders.some((code) => code.includes('var<uniform>'))).toBe(true);
+    for (const [view, nearer] of [
+      [outer, 'max('],
+      [cameras.custom(root), 'min('],
+      [cameras.layered(root, 1), 'min('],
+    ] as const) {
+      const piped = root.pipe(outer.inject()).pipe(view.inject());
+      const wgsl = tgpu.resolve([piped.createComputePipeline({ compute })]);
+      expect(wgsl.match(/var<uniform>/g)).toHaveLength(1);
+      expect(wgsl).toContain(nearer);
+    }
   });
 
   it('reads last frame’s uniform in code `history.previously` compiled', () => {

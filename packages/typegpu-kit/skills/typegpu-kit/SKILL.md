@@ -24,6 +24,7 @@ Look up each feature here before writing it. Each line names its modules and a f
   - A scene on React Native: `useScene`, or `host` without React. For a callback result, pass a worklet or use `on: 'js'`; [on React Native](../../docs/kit/hosting.md#on-react-native).
   - GPU work on a React Native worker, and values between runtimes: `runtimes`; [the runtime pieces](../../docs/kit/hosting.md#the-runtime-pieces).
   - A host of your own: `hosting`; [a host of your own](../../docs/kit/hosting.md#a-host-of-your-own).
+  - A submitted or discarded encoder: `frame.onSettle`; a completed tick, even idle: `frame.afterSubmit`; [after the submit](../../docs/kit/frames.md#after-the-submit).
   - A frame-rate cap, such as a 30/60/max setting: `maxRate` on `frames.animate` or a host; [running the loop](../../docs/kit/frames.md#running-the-loop).
 - Look
   - Many models, finished: shadows, occlusion, TAA and bloom in one file to copy, [look.ts](../../docs/recipes/lit-models/look.ts), which [the finished look](../../docs/recipes/lit-models.md) explains.
@@ -89,7 +90,9 @@ Look up each feature here before writing it. Each line names its modules and a f
   - A varying list on the GPU: `liveLists`.
   - States and transitions per object: `machines`.
   - Neighbours, flocks, crowds: `grid`; [fishtank/school.ts](../../docs/examples/fishtank/school.ts).
-  - Results on the CPU: `counters`, `readback`.
+  - Results on the CPU: `counters`, `readback`. When clearing a buffer in a frame, [reset the readback on submit](../../docs/kit/readback.md) with `reset(frame)`.
+  - A typed range or several buffers in one map: `readback.create` with `as` or [`readback.batch`](../../docs/kit/readback.md#reading-several-buffers-together).
+  - Readback or GPU timing on [your own encoder](../../docs/kit/readback.md#with-your-own-encoder): `capture(encoder)` on the reader or profiler, then `pump()` after submit or `pump('discarded')` if abandoned.
   - Sums, bounds or packed offsets across a workgroup's invocations: `workgroup`.
   - Keys sorted with a payload, such as splats back to front: `sorter`.
   - An effect you can scrub: compute it from seed and age, as in [scrubbed effects](../../docs/recipes/scrubbed-effects.md).

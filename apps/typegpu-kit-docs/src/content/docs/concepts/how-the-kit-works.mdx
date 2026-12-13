@@ -169,7 +169,7 @@ Each module came from a factory, `create(root, options)`. A factory allocates wh
 - **`'use gpu'` functions** your shaders can call, on modules that have them, such as particles' `emit`.
 - **`destroy()`**, which frees what the module made and nothing it borrowed. `glow.destroy()` frees the glow's textures, and the screen's stay.
 
-The **second rule** is that a module is a factory that borrows. It takes the root and the resources you hand it, and destroys only what it made, so two glows share nothing. A recording method takes the smallest piece of the frame it needs. One that adds to a pass you opened takes the pass. One that records passes or copies of its own takes the frame or its encoder. One that works after the submit takes the frame. Maths on the CPU takes numbers, as `view.update(frame.dt)` does.
+The **second rule** is that a module is a factory that borrows. It takes the root and the resources you hand it, and destroys only what it made, so two glows share nothing. A recording method takes the smallest piece of the frame it needs. One that adds to a pass you opened takes the pass. One that records passes or copies of its own takes the frame or its encoder. One that works after the submit takes the frame, or an encoder whose submit you report with `pump()`. Maths on the CPU takes numbers, as `view.update(frame.dt)` does.
 
 The figure shows a larger frame: a flow field, particles, a readback and a glow, each recording into the one encoder. Turn a module off to see what it recorded.
 

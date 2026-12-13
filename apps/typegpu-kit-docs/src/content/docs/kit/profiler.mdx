@@ -81,6 +81,8 @@ Chrome rounds timestamps to 100 µs, so a short pass reads as zero or noise. `ch
 
 </Rules>
 
+With your own encoder, call `gpu.capture(encoder)` after the timed passes and `gpu.pump()` after `encoder.submit()`. If you abandon the commands or submission throws, call `gpu.pump('discarded')` before the next capture. As with [readback](/kit/readback/#with-your-own-encoder), `lastFrame` counts distinct raw encoders from 0, including skipped captures.
+
 A kit module that opens passes takes the writes in its last argument, a `profiler.Timed`:
 
 ```ts

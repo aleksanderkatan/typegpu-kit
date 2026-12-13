@@ -10,7 +10,8 @@
 
 import { common, d, std, tgpu, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
 import * as bindings from './bindings.ts';
-import { encoderOf, type Frame } from './frames.ts';
+import { onSettle } from './encoderSubmit.ts';
+import { encoderOf, type Frame, type Outcome } from './frames.ts';
 import type { Inject } from './inject.ts';
 import * as pipelines from './pipelines.ts';
 
@@ -77,7 +78,7 @@ export interface Feed extends Disposable {
    * shader decodes with `srgbToLinear`. Uncovered texels of `'contain'` are transparent black.
    */
   readonly texture: ReturnType<typeof createTexture>;
-  /** Counts frames written. Compare it between frames to tell a new one apart. */
+  /** Counts pictures written, including the picture being recorded until a discard. */
   readonly frames: number;
   /** The last frame's width and height after rotation, or zero before the first. */
   readonly frameSize: readonly [number, number];
@@ -153,31 +154,34 @@ function fitInto(
 function orientation(crop: Options | undefined) {
   const frameSize: [number, number] = [0, 0];
   const value = { scale: d.vec2f(1), turns: 0, mirrored: 0 };
-  const last = { width: 0, height: 0, turns: -1, mirrored: false };
+  const shape = { width: 0, height: 0, rotation: 0 as Rotation, mirrored: false };
 
   return {
     frameSize,
     value,
+    shape,
 
-    /** Takes `picture`'s shape, and returns whether it changed. */
-    follow(picture: Imported): boolean {
-      const turns = (picture.rotation ?? 0) / 90;
-      const mirrored = picture.mirrored ?? false;
-      const { width, height } = picture;
+    /** Takes `picture`'s shape, and returns whether it changed. A size of zero fits as is. */
+    follow(picture: Omit<Imported, 'texture'>): boolean {
+      const { width, height, rotation = 0, mirrored = false } = picture;
       if (
-        width === last.width &&
-        height === last.height &&
-        turns === last.turns &&
-        mirrored === last.mirrored
+        width === shape.width &&
+        height === shape.height &&
+        rotation === shape.rotation &&
+        mirrored === shape.mirrored
       ) {
         return false;
       }
-      Object.assign(last, { width, height, turns, mirrored });
+      Object.assign(shape, { width, height, rotation, mirrored });
 
+      const turns = rotation / 90;
       const sideways = turns % 2 === 1;
       frameSize[0] = sideways ? height : width;
       frameSize[1] = sideways ? width : height;
-      if (crop) fitInto(value.scale, frameSize[0], frameSize[1], crop.size, crop.fit ?? 'cover');
+      if (crop) {
+        const { size, fit = 'cover' } = crop;
+        fitInto(value.scale, frameSize[0] || size[0], frameSize[1] || size[1], size, fit);
+      }
       value.turns = turns;
       value.mirrored = mirrored ? 1 : 0;
       return true;
@@ -232,7 +236,7 @@ export const sample = (uv: d.v2f) => {
  * part
  * @binds 0 storage, 1 uniform: `video.sample`, the orientation, beside the frame and its sampler
  * @records `update` and `record` into a render pass of their own, before the passes that read
- * the texture.
+ * the texture. A discarded frame leaves the same picture available for retry.
  * @returns a feed you update every frame and destroy
  */
 export function create(root: TgpuRoot, options: Options): Feed {
@@ -263,30 +267,48 @@ export function create(root: TgpuRoot, options: Options): Feed {
   let seen = 0;
   let frames = 0;
   let time = 0;
+  // What the last submit kept, which a discard goes back to
+  const kept = { ...oriented.shape, seen, frames, time };
   const crop = { origin: [0, 0] as [number, number], extent: [1, 1] as [number, number] };
   const pass = {
     colorAttachments: { view: target, loadOp: 'clear' as const, storeOp: 'store' as const },
   };
 
-  const record = (into: Frame | TgpuCommandEncoder, picture: Imported) => {
+  const fitTo = (picture: Omit<Imported, 'texture'>) => {
     // Write the fitting only when the frame's shape changes
-    if (oriented.follow(picture)) {
-      const { scale } = oriented.value;
-      crop.origin[0] = 0.5 - scale.x / 2;
-      crop.origin[1] = 0.5 - scale.y / 2;
-      crop.extent[0] = scale.x;
-      crop.extent[1] = scale.y;
-      fitting.write(oriented.value);
-    }
+    if (!oriented.follow(picture)) return;
+    const { scale } = oriented.value;
+    crop.origin[0] = 0.5 - scale.x / 2;
+    crop.origin[1] = 0.5 - scale.y / 2;
+    crop.extent[0] = scale.x;
+    crop.extent[1] = scale.y;
+    fitting.write(oriented.value);
+  };
 
+  const settle = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'submitted') {
+      Object.assign(kept, oriented.shape);
+      kept.seen = seen;
+      kept.frames = frames;
+      kept.time = time;
+    } else {
+      ({ seen, frames, time } = kept);
+      fitTo(kept);
+    }
+  };
+
+  const record = (into: Frame | TgpuCommandEncoder, picture: Imported, serial = seen) => {
+    fitTo(picture);
     const group = root.createBindGroup(frameLayout, { frame: picture.texture });
     const recording = encoderOf(into).beginRenderPass(pass);
     recording.setBindGroup(group);
     recording.setPipeline(pipeline);
     recording.draw(3);
     recording.end();
+    seen = serial;
     frames += 1;
     time = picture.time ?? 0;
+    onSettle(into, settle);
   };
 
   return {
@@ -304,7 +326,7 @@ export function create(root: TgpuRoot, options: Options): Feed {
     crop,
 
     attach(next) {
-      if (next !== attached) seen = 0;
+      if (next !== attached) seen = kept.seen = 0;
       attached = next;
     },
 
@@ -312,11 +334,10 @@ export function create(root: TgpuRoot, options: Options): Feed {
       if (!attached) return;
       const picture = attached.latest(root.device, seen);
       if (!picture || picture.serial === seen) return;
-      seen = picture.serial;
-      record(frame, picture);
+      record(frame, picture, picture.serial);
     },
 
-    record,
+    record: (into, picture) => record(into, picture),
 
     initAsync: () => pipelines.compile([pipeline]),
     destroy,

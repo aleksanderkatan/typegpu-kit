@@ -30,8 +30,8 @@ import {
   type TgpuRoot,
   type TgpuUniform,
 } from 'typegpu';
-import { afterEncoderSubmit } from './encoderSubmit.ts';
-import { encoderOf, type Frame } from './frames.ts';
+import { onSettle } from './encoderSubmit.ts';
+import { encoderOf, type Frame, type Outcome } from './frames.ts';
 import {
   byteViews,
   componentsOf,
@@ -853,7 +853,8 @@ export function create<T extends AnyTableDef>(
   };
 
   /** Settles the copies a flush recorded, once their encoder submits or at once for an encoder. */
-  const sent = () => {
+  const sent = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'discarded') return;
     for (const part of kept) part.kept.count = part.kept.recorded = 0;
     for (let i = 0; i < heldCount; i++) listed[held[i]] &= ~HELD;
     heldCount = 0;
@@ -1096,7 +1097,7 @@ export function create<T extends AnyTableDef>(
           sent();
           finished();
         } else {
-          afterEncoderSubmit(frame, sent);
+          onSettle(frame, sent);
           if (!recording) {
             recording = frame;
             frame.afterSubmit(finished);

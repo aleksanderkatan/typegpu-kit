@@ -8,7 +8,8 @@ import { type CameraBase } from '../cameras.ts';
 import { type Inject } from '../inject.ts';
 import { memo, passInto } from '../memo.ts';
 import { type Depth, type SizeSource } from '../targets.ts';
-import { encoderOf, type Frame } from '../frames.ts';
+import { onSettle } from '../encoderSubmit.ts';
+import { encoderOf, type Frame, type Outcome } from '../frames.ts';
 import { decode, encode } from './octahedral.ts';
 import { randf } from '@typegpu/noise';
 import {
@@ -74,8 +75,8 @@ export interface Options {
   /** Sets initial values over `defaults`. Default `defaults`, with radius 0.5 and power 2.2. */
   readonly settings?: Partial<d.InferInput<typeof Settings>>;
   /**
-   * Controls whether `record` traces in the current frame. When false, the first `record` clears
-   * `output` to full visibility and later ones record nothing. Skip the prepass yourself. The
+   * Controls whether `record` traces in the current frame. When false, the first submitted pass
+   * clears `output` to full visibility and later ones record nothing. Skip the prepass yourself. The
    * textures and pipelines stay allocated. Default always.
    * @cpu
    */
@@ -245,7 +246,7 @@ const denoiseLayout = tgpu.bindGroupLayout({ raw: { texture: d.texture2d(d.f32) 
  * the settings, the region and frame, and with `temporal` the frame indices; the trace and the
  * denoise, with a group each
  * @records `record` after the pass that draws `depth`, before the passes that shade; with
- * `temporal`, a copy advances the frame.
+ * `temporal`, a copy advances the frame. While disabled, one pass clears each output.
  * @param view the camera that drew `depth`, which shading's `cameras.current` must match
  * @param options.depth the depth drawn before shading, read at every `record`
  * @param options.normal normals from `ao.normal` drawn with `depth`, read at every `record`
@@ -511,6 +512,9 @@ export function create(root: TgpuRoot, view: CameraBase, options: Options): Ao {
 
   // Whether a disabled occlusion cleared its output, which a resize replaces
   let cleared = false;
+  const settle = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'discarded') cleared = false;
+  };
   const follow = () => {
     current = depth();
     if (!maps.fit()) return;
@@ -551,10 +555,15 @@ export function create(root: TgpuRoot, view: CameraBase, options: Options): Ao {
     initAsync: () => pipelines.compile([traced, denoised]),
 
     record(target, timing) {
-      const encoder = encoderOf(target);
       follow();
-      if (!enabled()) {
-        if (!cleared) encoder.beginRenderPass(into(maps.views.occlusion)).end();
+      const off = !enabled();
+      if (off && cleared && !timing?.timestampWrites) return;
+      const encoder = encoderOf(target);
+      if (off) {
+        if (!cleared) {
+          encoder.beginRenderPass(into(maps.views.occlusion)).end();
+          onSettle(target, settle);
+        }
         cleared = true;
         if (timing?.timestampWrites) profiler.untimedFrame(encoder, timing.timestampWrites);
         return;

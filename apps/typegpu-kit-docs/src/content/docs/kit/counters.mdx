@@ -65,7 +65,7 @@ Use `{ per: 'frame' }` to count objects in a frame, such as the stampede's skinn
 
 ## Starting again
 
-`clear(frame)` sets every counter to 0 in the frame and drops the reads made before it, so the next gains count from the clear. Record it before the passes that add, as at a restart:
+`clear(frame)` sets every counter to 0 in the frame and drops earlier reads when the encoder submits. A capture recorded after the clear still counts. If you discard the frame, you keep the previous totals and gains. With a bare encoder, `clear` drops earlier reads immediately. Record it before the passes that add, as at a restart:
 
 ```ts twoslash
 import { tgpu } from 'typegpu';

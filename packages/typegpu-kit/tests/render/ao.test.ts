@@ -1,4 +1,4 @@
-import { bindings, cameras, passes, targets, type profiler } from '@typegpu/kit';
+import { bindings, cameras, frames, passes, targets, type profiler } from '@typegpu/kit';
 import { recordingRoot } from '@typegpu/kit/testing';
 import { d, tgpu } from 'typegpu';
 import { describe, expect, it } from 'vitest';
@@ -114,10 +114,20 @@ describe('ao', () => {
     ]);
   });
 
-  it('clears again when off after the depth changes size', () => {
-    const { recording, size, early, switched, frame } = setup();
+  it('clears again when off after a discarded frame, and after the depth changes size', () => {
+    const { recording, root, size, early, switched, occlusion, frame } = setup();
     switched.on = false;
-    frame();
+    const lost = frames.create(root, (each) => {
+      occlusion.record(each);
+      throw new Error('lost');
+    });
+    expect(() => lost.run(0)).toThrow('lost');
+    const off = frames.create(root, (each) => occlusion.record(each));
+    expect(recorded(recording.log, () => (off.run(0), off.run(1)))).toEqual([
+      'begin-render',
+      'end-render',
+      'submit',
+    ]);
     size.width = 80;
     early.fit();
     expect(recorded(recording.log, frame)).toEqual(['begin-render', 'end-render', 'submit']);

@@ -1,13 +1,13 @@
 ---
 title: Frames
-description: A frame loop that hands you one command encoder each frame and submits it once, with the time and callbacks that run after the submit.
+description: A frame loop with a clock, a command encoder on demand and callbacks for submitted and discarded work.
 modules: [kit/frames]
 ---
 
 import Rules from '../../../components/site/Rules.astro';
 import FrameSteps from '../../../components/viz/FrameSteps.astro';
 
-Modules record into an encoder you hand them. The loop creates one encoder each frame, runs your recorder with it and submits it once, so a GPU capture shows the whole frame.
+Modules record into an encoder you hand them. The loop creates an encoder the first time you read `frame.encoder` and submits it when your recorder returns. If you skip drawing and never read the encoder, the clock still advances without a GPU submission.
 
 <FrameSteps />
 
@@ -26,10 +26,10 @@ frames.animate(loop); // calls loop.run(seconds) at every animation frame
 
 <Rules>
 
-- **The clock** `time` is seconds since the first submitted frame. `dt` is seconds since the previous frame and is `0` on the first. `index` counts frames submitted before this one. `loop.seconds` holds the time of the last submitted frame, so a frame that throws leaves it unchanged.
-- **Scheduling** The loop schedules nothing. `run(seconds)` records one frame and submits it. It throws a `RangeError` if `seconds` isn't finite or is smaller than `loop.seconds`.
+- **The clock** `time` is seconds since the first completed frame. `dt` is seconds since the previous frame and is `0` on the first. `index` counts frames completed before this one. `loop.seconds` holds the time you passed to `run` for the last completed frame.
+- **Scheduling** The loop schedules nothing. `run(seconds)` returns `true` for a completed frame, including an idle one. It throws a `RangeError` if `seconds` isn't finite or is smaller than `loop.seconds`.
 - **Animating** [`frames.animate(loop)`](#running-the-loop) calls `run` at every animation frame. A test or a benchmark [calls `run` itself](#stepping-by-hand).
-- **Synchronous** The recorder is synchronous. Returning a promise throws a `TypeError`, and so does calling `run` from inside it.
+- **Synchronous** The recorder is synchronous. Returning a promise throws a `TypeError`. Calling `run` from inside the recorder also throws.
 - **Errors** If the recorder throws or calls `destroy()`, the frame submits no further commands and the clock doesn't advance. Queue writes and commands already sent with [`frame.submit()`](#submitting-early) still run. After `destroy()`, `run` returns `false`.
 
 </Rules>
@@ -69,34 +69,35 @@ new IntersectionObserver(([entry]) =>
 
 ## After the submit
 
-A readback records its copy in the frame but can only map it once the copy is submitted. A module that has to wait for the submit registers a callback while it records:
+Use `frame.afterSubmit(callback)` for work that needs the whole frame to finish, such as presenting a canvas. It runs once even on an idle frame. Use `frame.onSettle(callback)` when a copy or pass depends on one encoder.
 
 ```ts twoslash
-import type { Frame } from '@typegpu/kit';
-import type { TgpuRoot } from 'typegpu';
+import { frames } from '@typegpu/kit';
+import type { TgpuRoot, TgpuCommandEncoder } from 'typegpu';
+declare const root: TgpuRoot;
+declare function copy(encoder: TgpuCommandEncoder): void;
+declare function map(): void;
+declare function release(): void;
 // ---cut---
-function createProbe(root: TgpuRoot /* , ... */) {
-  const map = () => {
-    // staging.mapAsync(GPUMapMode.READ).then(...)
-  };
-
-  return {
-    record(frame: Frame) {
-      // copy into the staging buffer on frame.encoder
-      frame.afterSubmit(map);
-    },
-  };
+function settle(outcome: 'submitted' | 'discarded') {
+  if (outcome === 'submitted') map();
+  else release();
 }
+
+const loop = frames.create(root, (frame) => {
+  copy(frame.encoder);
+  frame.onSettle(settle);
+});
 ```
 
-- Callbacks run right after the frame's last submit, in registration order, and only for frames that finish.
-- Every callback runs even if one throws. The frame still counts. `run` throws the callback error afterwards, or an `AggregateError` if several failed.
-- `afterSubmit` throws unless its own frame is recording. Each `run` makes a new `Frame`, so a module that acts once per frame can tell frames apart by that object.
-- Create the callback once, as above, so recording allocates nothing.
+- Each registration runs once. An early submit reports `'submitted'` immediately, even if the recorder later throws. A failed submit or an abandoned recording reports `'discarded'`. A finished frame that never read the encoder lost nothing, so it reports `'submitted'`.
+- Register callbacks only while recording. During a callback you can't record more commands or register more callbacks.
+- The loop runs all callbacks due, in registration order for each hook. If callbacks throw, a completed frame still counts. `run` rethrows the one error, or an `AggregateError` of every error in the frame, including the recorder's.
+- A `Frame` you build yourself can omit `onSettle`. Kit modules then settle through its `afterSubmit`, so they learn only of frames that finish.
 
 ## Submitting early
 
-`frame.submit()` submits the commands recorded so far. The next access to `frame.encoder` creates another encoder, and the loop submits the remaining commands when your recorder returns. Before you submit early, try [per-step values](/kit/clock/#a-value-per-step). Each early submit adds a `queue.submit` and splits the frame in a GPU capture.
+`frame.submit()` submits the commands recorded so far. The next access to `frame.encoder` creates another encoder, and the loop submits the remaining commands when your recorder returns. Before you submit early, try [per-step values](/kit/clock/#a-value-per-step). Each early submit with an encoder adds a `queue.submit` and splits the frame in a GPU capture.
 
 ```ts twoslash
 import type { Frame } from '@typegpu/kit';
@@ -124,7 +125,6 @@ function frame(frame: Frame) {
 - Only the recorder you pass to `frames.create` calls `submit()`. A module never submits. It reads `frame.encoder` at each call and never keeps it, since a kept encoder may already have been submitted.
 - A recording method that takes a frame or an encoder reads the encoder with `frames.encoderOf(target)` at each call.
 - A frame ending with `submit()` sends no empty command buffer. It creates another encoder only if `frame.encoder` is read again.
-- Kit modules mark their recorded copies as sent when their encoder submits. Copies sent by an early `frame.submit()` still count if the frame throws later. A `Frame` you build yourself marks them through `afterSubmit`, after its last submit.
 
 Submit once per frame unless an early submit is required. Use one when:
 
@@ -160,6 +160,6 @@ const msPerStep = (performance.now() - start) / STEPS;
 ```
 
 - `run` takes a time in seconds. With `i * STEP`, the first frame has a `dt` of zero. Each later frame advances by one step.
-- Each `run` submits, so a uniform written for one step can't change what the step before it reads. No [count on the GPU](/kit/clock/#a-value-per-step) is needed here.
+- Each step that reads the encoder submits, so a uniform written for one step can't change what the step before it reads. No [count on the GPU](/kit/clock/#a-value-per-step) is needed here.
 - `onSubmittedWorkDone()` resolves once the GPU has finished everything submitted. Wait for it before stopping a timer or reading results.
 - A [fixed step](/kit/clock/) of the same length runs exactly one step per frame. A canvas surface of a [fixed size](/kit/web/#a-fixed-size) draws the same pixels on every screen, and `offscreenSurface` from [`@typegpu/kit/testing`](/kit/testing/) gives the scene a surface without a canvas.

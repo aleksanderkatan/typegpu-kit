@@ -20,7 +20,7 @@ function setup(options: readback.Options = {}, after?: (frame: Frame) => void) {
 
   const copies = () => log.events.filter((e) => e === 'copy-buffer').length;
 
-  return { counts, probe, loop, copies };
+  return { root, counts, probe, loop, copies };
 }
 
 it('keeps the latest value at a rate when asked to', async () => {
@@ -37,8 +37,8 @@ it('keeps the latest value at a rate when asked to', async () => {
   expect(probe.latestFrame).toBe(4);
 });
 
-it('keeps its rate when frame times jitter', async () => {
-  const { loop, copies } = setup({ hz: 30 });
+it('keeps its rate when frame times jitter, and copies every raw encoder', async () => {
+  const { root, probe, loop, copies } = setup({ hz: 30 });
 
   let time = 0;
   for (let i = 0; i < 60; i++) {
@@ -48,20 +48,15 @@ it('keeps its rate when frame times jitter', async () => {
   }
 
   expect(copies()).toBe(30);
-});
 
-it('copies at the next capture after a request, once, with no read waiting', async () => {
-  const { probe, loop, copies } = setup();
-
-  loop.run(0);
-  probe.request();
-  loop.run(1);
-  loop.run(2);
-  await settle();
-
-  expect(copies()).toBe(1);
-  expect(probe.take()).toEqual([1, 2, 3, 4]);
-  expect(probe.latestFrame).toBe(1);
+  for (let i = 0; i < 2; i++) {
+    const encoder = root.createCommandEncoder();
+    probe.capture(encoder);
+    encoder.submit();
+    probe.pump();
+    await settle();
+  }
+  expect([copies(), probe.latestFrame]).toEqual([32, 1]);
 });
 
 it('skips a full staging ring and keeps a request pending until a slot frees', async () => {
@@ -82,74 +77,118 @@ it('skips a full staging ring and keeps a request pending until a slot frees', a
   expect(copies()).toBe(4);
 });
 
-it('drops results of copies recorded before a reset', async () => {
-  const { counts, probe, loop } = setup();
-
-  const value = probe.next();
-  loop.run(0); // copies [1, 2, 3, 4]
-  probe.reset();
-  counts.write([5, 6, 7, 8]);
-  loop.run(1); // the stale result is dropped and the promise waits for this capture
-
-  await expect(value).resolves.toEqual([5, 6, 7, 8]);
-});
-
-it('recaptures when the frame that copied is not submitted', async () => {
-  let fail = false;
-  const { probe, loop, copies } = setup({}, () => {
-    if (fail) throw new Error('recording failed');
-  });
-
-  const value = probe.next();
-  fail = true;
-  expect(() => loop.run(0)).toThrow('recording failed'); // copied, never submitted
-  fail = false;
-  loop.run(0);
-
-  expect(copies()).toBe(2);
-  await expect(value).resolves.toEqual([1, 2, 3, 4]);
-});
-
-it('reads a copy that an early submit sent before its frame threw', async () => {
+it('copies once for each request or promise, at the next capture whose encoder submits', async () => {
+  let mode: 'send' | 'drop' | 'early' = 'send';
   const { probe, loop, copies } = setup({}, (frame) => {
-    frame.submit();
-    throw new Error('recording failed');
+    probe.capture(frame); // a frame records one copy
+    if (mode === 'early') frame.submit();
+    if (mode !== 'send') throw new Error('recording failed');
   });
 
+  loop.run(0);
+  expect(copies()).toBe(0);
   probe.request();
-  expect(() => loop.run(0)).toThrow('recording failed');
+  loop.run(1);
+  loop.run(2);
   await settle();
+  expect([copies(), probe.latestFrame, probe.take()]).toEqual([1, 1, [1, 2, 3, 4]]);
 
-  expect(probe.latest).toEqual([1, 2, 3, 4]);
-  expect(copies()).toBe(1);
+  const value = probe.next();
+  mode = 'drop';
+  expect(() => loop.run(3)).toThrow('recording failed');
+  mode = 'early';
+  expect(() => loop.run(3)).toThrow('recording failed');
+  await expect(value).resolves.toEqual([1, 2, 3, 4]);
+  expect(copies()).toBe(3);
 });
 
-it('keeps its rate when the dropped copy was recorded before a reset', () => {
-  let fail = false;
+it('retries a discarded copy at once, but keeps its rate after a reset', () => {
+  let fail = true;
   const { probe, loop, copies } = setup({ hz: 10 }, () => {
     if (fail) throw new Error('recording failed');
   });
 
-  fail = true;
-  expect(() => loop.run(0)).toThrow('recording failed'); // copied, never submitted
-  fail = false;
-  probe.reset();
-  loop.run(0.05);
-
-  expect(copies()).toBe(1);
+  for (const [time, reset, copied] of [
+    [0, false, 2],
+    [0.1, true, 3],
+  ] as const) {
+    fail = true;
+    expect(() => loop.run(time)).toThrow('recording failed');
+    fail = false;
+    if (reset) probe.reset();
+    loop.run(time + 0.02);
+    expect(copies()).toBe(copied);
+  }
 });
 
-it('captures for a promise from next, then stops', async () => {
-  const { probe, loop, copies } = setup();
+it('never reuses a live encoder’s staging buffer in a nested or raw capture', async () => {
+  const { root, probe, loop, copies } = setup({ staging: 2 }, () => {
+    probe.request();
+    probe.capture(root.createCommandEncoder());
+    probe.request();
+    frames.create(root, (frame) => probe.capture(frame)).run(0); // skipped: nothing is free
+  });
 
-  const value = probe.next();
+  const first = probe.next();
   loop.run(0);
-  expect(copies()).toBe(1);
-  await expect(value).resolves.toEqual([1, 2, 3, 4]);
-  expect(probe.latestFrame).toBe(0);
+  expect(copies()).toBe(2);
+  await expect(first).resolves.toEqual([1, 2, 3, 4]);
+});
 
-  loop.run(1);
-  expect(copies()).toBe(1); // nothing waits any more
+it('applies a reset with a frame at its submit, and keeps the copy made after it', async () => {
+  const { root, counts, probe, loop } = setup();
+  const old = probe.next();
+  loop.run(0); // copies [1, 2, 3, 4]
+  counts.write([5, 6, 7, 8]);
+  probe.request();
+  let fail = true;
+  const resetting = frames.create(root, (frame) => {
+    probe.reset(frame);
+    probe.capture(frame);
+    if (fail) throw new Error('dropped');
+  });
+
+  expect(() => resetting.run(0)).toThrow('dropped');
+  fail = false;
+  resetting.run(0);
+  await settle();
+  expect(probe.take()).toEqual([5, 6, 7, 8]);
+  loop.run(1); // the promise whose copy the reset dropped waits for this capture
+  await expect(old).resolves.toEqual([5, 6, 7, 8]);
+  frames.create(root, (frame) => probe.reset(frame)).run(0); // without an encoder
+  expect(probe.latest).toBeUndefined();
+});
+
+it('reads buffers and ranges together from a raw encoder, once pumped', async () => {
+  const { root, log } = recordingRoot();
+  const count = root.createBuffer(d.u32, 3);
+  const position = root.createBuffer(d.vec3f, d.vec3f(1, 2, 3));
+  const source = root.createBuffer(d.arrayOf(d.f32, 4), [1, 2, 3, 4]);
+  const row = { source, as: Float32Array, offset: 4, size: 8 };
+  const probe = readback.batch(root, { count, position, row }, { staging: 1 });
+  expectTypeOf(probe).toEqualTypeOf<
+    Readback<{ count: number; position: d.v3f; row: Float32Array<ArrayBuffer> }>
+  >();
+
+  const first = probe.next();
+  probe.capture(root.createCommandEncoder());
+  expect(() => probe.capture(root.createCommandEncoder())).toThrow(/pump/);
+  probe.pump('discarded');
+  const encoder = root.createCommandEncoder();
+  probe.capture(encoder);
+  encoder.submit();
+  await settle();
+  expect(probe.latest).toBeUndefined();
+  probe.pump();
+  const held = await first;
+  expect(probe.latestFrame).toBe(1);
+
+  source.write([5, 6, 7, 8]);
+  const second = probe.next();
+  frames.create(root, (frame) => probe.capture(frame)).run(0);
+  expect((await second).row).toEqual(new Float32Array([6, 7]));
+  expect(held).toEqual({ count: 3, position: d.vec3f(1, 2, 3), row: new Float32Array([2, 3]) });
+  expect(log.events.filter((e) => e === 'copy-buffer')).toHaveLength(9);
 });
 
 it('rejects pending and future reads on destroy and stops capturing', async () => {
@@ -165,43 +204,6 @@ it('rejects pending and future reads on destroy and stops capturing', async () =
   await expect(probe.next()).rejects.toThrow('The readback was destroyed.');
   loop.run(1);
   expect(copies()).toBe(1);
-});
-
-it('records one copy a frame, however often capture is called', () => {
-  const { root, log } = recordingRoot();
-  const counts = root.createBuffer(d.u32).$usage('storage');
-  const probe = readback.create(root, counts, { hz: 1000 });
-
-  const loop = frames.create(root, (frame) => {
-    probe.capture(frame);
-    probe.capture(frame);
-  });
-
-  loop.run(0);
-  loop.run(1);
-
-  expect(log.events.filter((e) => e === 'copy-buffer')).toHaveLength(2);
-});
-
-it('captures into the frame’s current encoder after an early submit', async () => {
-  const { root, log } = recordingRoot();
-  const counts = root.createBuffer(d.arrayOf(d.u32, 4)).$usage('storage');
-  const results = root.createBuffer(d.arrayOf(d.u32, 4));
-  counts.write([1, 2, 3, 4]);
-  results.write([9, 9, 9, 9]);
-
-  const probe = readback.create(root, counts, { hz: 1000 });
-  const loop = frames.create(root, (frame) => {
-    counts.copyFrom(results, frame.encoder);
-    frame.submit();
-    probe.capture(frame);
-  });
-
-  loop.run(0);
-  await settle();
-
-  expect(log.events).toEqual(['copy-buffer', 'submit', 'copy-buffer', 'submit']);
-  expect(probe.latest).toEqual([9, 9, 9, 9]);
 });
 
 it('fails the reads of a copy whose decode throws, and frees its staging buffer', async () => {
@@ -290,6 +292,19 @@ it('rejects a ring without staging buffers, and a rate of zero', () => {
   expect(() => readback.create(root, counts, { hz: 0 })).toThrow(RangeError);
   expect(() => readback.create(root, counts, { bytes: true, offset: 2 })).toThrow(RangeError);
   expect(() => readback.create(root, counts, { bytes: true, size: 8 })).toThrow(RangeError);
+  const usage = GPUBufferUsage.COPY_SRC;
+  const short = root.createBuffer(
+    d.arrayOf(d.u16, 3),
+    root.device.createBuffer({ size: 6, usage }),
+  );
+  expect(() => readback.create(root, short)).toThrow('6-byte buffer');
+  const rows = root.createBuffer(d.arrayOf(d.u32, 4));
+  expect(() => readback.create(root, rows, { as: Float64Array, offset: 4, size: 8 })).toThrow(
+    RangeError,
+  );
+  expect(() => readback.batch(root, {})).toThrow(RangeError);
+  // @ts-expect-error a range names its typed array
+  expect(() => readback.batch(root, { rows: { source: rows, offset: 2 } })).toThrow(RangeError);
 });
 
 it('reads bytes without decoding the schema, through a decode of its own, or a range', async () => {

@@ -87,7 +87,11 @@ async function measure(fixture: Fixture) {
   const instance = await built.create(others);
   const created = log.submissions - submitted;
 
-  const loop = frames.create(root, (frame) => instance.frame(frame));
+  const loop = frames.create(root, (frame) => {
+    instance.frame(frame);
+    // Always give the harness one submit of its own, even for a CPU-only module.
+    void frame.encoder;
+  });
   const { run } = driven(loop, undefined, 1 / 60);
 
   await run(3);

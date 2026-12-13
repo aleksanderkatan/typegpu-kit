@@ -1,6 +1,13 @@
-import { d, type TgpuBuffer, type TgpuRoot } from 'typegpu';
+import {
+  d,
+  readFromArrayBuffer,
+  type TgpuBuffer,
+  type TgpuCommandEncoder,
+  type TgpuRoot,
+} from 'typegpu';
 import { cadence } from './clock.ts';
-import type { Frame } from './frames.ts';
+import { onSettle } from './encoderSubmit.ts';
+import type { Frame, Outcome } from './frames.ts';
 import { staging } from './staging.ts';
 
 export interface Options {
@@ -11,7 +18,8 @@ export interface Options {
   readonly staging?: number;
   /**
    * Also captures for `latest` this many times per second on average, in the frame closest to each
-   * tick. Without a rate, only `next()` and `request` cause captures. Default none.
+   * tick. An encoder alone has no clock, so each of its captures is due. Without a rate, only
+   * `next()` and `request` cause captures. Default none.
    */
   readonly hz?: number;
 }
@@ -26,13 +34,26 @@ export interface DecodeOptions<S extends d.AnyWgslData, T> extends Options {
   readonly decode: (value: d.Infer<S>) => T;
 }
 
-export interface BytesOptions<T = ArrayBuffer> extends Options {
-  /** Reads the copied bytes without decoding them through the buffer's schema. */
-  readonly bytes: true;
+interface Range {
   /** Copies from this many bytes into the buffer, a multiple of 4. Default 0. */
   readonly offset?: number;
   /** Copies this many bytes, a multiple of 4. Default the rest of the buffer after `offset`. */
   readonly size?: number;
+}
+
+interface ArrayType {
+  readonly BYTES_PER_ELEMENT: number;
+  new (buffer: ArrayBuffer): ArrayBufferView;
+}
+
+export interface TypedOptions<A extends ArrayType> extends Options, Range {
+  /** Reads a new typed array. Both byte counts must also be multiples of its element size. */
+  readonly as: A;
+}
+
+export interface BytesOptions<T = ArrayBuffer> extends Options, Range {
+  /** Reads the copied bytes without decoding them through the buffer's schema. */
+  readonly bytes: true;
   /**
    * Converts the copied bytes to the value returned by `next` and `latest`, such as typed arrays of
    * your own. The bytes are valid only during the call, so copy what you keep. If it throws, reads
@@ -46,7 +67,7 @@ export interface BytesOptions<T = ArrayBuffer> extends Options {
 export interface Readback<T> extends Disposable {
   /** Reports the latest value read, or undefined before the first read and after `reset`. */
   readonly latest: T | undefined;
-  /** Identifies the frame copied for `latest`, or -1 if there is no value. */
+  /** Gives the frame index or zero-based raw encoder number for `latest`, or -1 before a read. */
   readonly latestFrame: number;
   /**
    * Returns `latest` once per completed copy, then undefined until the next copy completes. Each
@@ -71,12 +92,15 @@ export interface Readback<T> extends Disposable {
    * the copy after submission. Call after the pass that writes the buffer. A second call in the
    * same frame does nothing.
    */
-  capture(frame: Frame): void;
+  capture(frame: Frame | TgpuCommandEncoder): void;
+  /** Maps a raw encoder's capture after you submit it. Pass `'discarded'` to retry its reads. */
+  pump(outcome?: Outcome): void;
   /**
    * Clears `latest` and discards results from copies already recorded, such as after resetting the
-   * source buffer. Reads waiting on those copies move to the next capture.
+   * source buffer. Reads waiting on those copies move to the next capture. With a frame, applies
+   * when its encoder submits and keeps copies recorded after the reset.
    */
-  reset(): void;
+  reset(frame?: Frame): void;
   /** Destroys the staging buffers and rejects the reads still waiting. */
   destroy(): void;
 }
@@ -87,7 +111,6 @@ interface Reader<T> {
 }
 
 interface Copy<T> {
-  epoch: number;
   sequence: number;
   frame: number;
   /** Keeps a request pending if the frame that captured it never submits. */
@@ -103,11 +126,15 @@ const destroyedError = () => new Error('The readback was destroyed.');
  * set, is finite and above 0, and `offset` and `size` are multiples of 4 that fit the buffer.
  *
  * @owns 3 buffers: staging buffers mapped in turn, as many as `staging`, each the size of the copy
- * @records `capture` after the pass that writes the buffer; a second capture in a frame does
- * nothing.
+ * @records one copy per source and one map after submit, even for a batch
  * @param source the buffer it copies
  * @returns a reader you capture into and destroy
  */
+export function create<S extends d.AnyWgslData, A extends ArrayType>(
+  root: TgpuRoot,
+  source: TgpuBuffer<S>,
+  options: TypedOptions<A>,
+): Readback<InstanceType<A>>;
 export function create<S extends d.AnyWgslData>(
   root: TgpuRoot,
   source: TgpuBuffer<S>,
@@ -128,35 +155,106 @@ export function create<S extends d.AnyWgslData>(
   source: TgpuBuffer<S>,
   options?: Options & { readonly bytes?: false },
 ): Readback<d.Infer<S>>;
-export function create<S extends d.AnyWgslData, T>(
+export function create(
   root: TgpuRoot,
-  source: TgpuBuffer<S>,
-  options: Options &
-    Partial<Pick<BytesOptions, 'offset' | 'size'>> & {
-      readonly bytes?: boolean;
-      readonly decode?: (value: never) => T;
-    } = {},
+  source: Source,
+  options: Options & Reading = {},
+): Readback<unknown> {
+  const { size, record, read } = partOf(root, source, options);
+  return createReader(root, size, options, record, read);
+}
+
+type Source = TgpuBuffer<d.AnyWgslData>;
+
+interface Reading extends Range {
+  readonly as?: ArrayType;
+  readonly bytes?: boolean;
+  readonly decode?: (value: never) => unknown;
+}
+
+/** One source's share of a staging buffer, which starts at byte `at`. */
+function partOf(root: TgpuRoot, source: Source, options: Reading, at = 0) {
+  const { as, bytes, decode } = options;
+  const length = d.sizeOf(source.dataType);
+  const padded = Math.ceil(length / 4) * 4;
+  const { offset = 0, size = (as ? length : padded) - offset } = options;
+  // A buffer you wrap can end before the padding
+  const held = padded === length ? length : Math.min(padded, root.unwrap(source).size);
+  const unit = Math.max(4, as?.BYTES_PER_ELEMENT ?? 4);
+  if (offset % unit !== 0 || size % unit !== 0 || offset < 0 || size <= 0 || offset + size > held) {
+    throw new RangeError(
+      `A readback's offset and size must be multiples of ${unit} bytes and fit in the ${held}-byte buffer. Got offset ${offset} and size ${size}.`,
+    );
+  }
+
+  return {
+    size,
+    record(encoder: GPUCommandEncoder, staged: GPUBuffer) {
+      encoder.copyBufferToBuffer(root.unwrap(source), offset, staged, at, size);
+    },
+    read(mapped: ArrayBuffer): unknown {
+      if (as) return new as(mapped.slice(at, at + size));
+      if (bytes && !decode) return mapped.slice(0);
+      const own = at > 0 ? mapped.slice(at, at + size) : mapped;
+      const value = bytes ? own : readFromArrayBuffer(own, source.dataType);
+      return decode ? decode(value as never) : value;
+    },
+  };
+}
+
+type Entry = Source | (Range & { readonly source: Source; readonly as: ArrayType });
+type Values<B> = {
+  [K in keyof B]: B[K] extends TgpuBuffer<infer S>
+    ? d.Infer<S>
+    : B[K] extends { as: infer A extends ArrayType }
+      ? InstanceType<A>
+      : never;
+};
+
+/**
+ * Reads named buffers together, through one staging buffer and one map. A buffer gives its schema
+ * value and a range with `as` gives a typed array.
+ *
+ * @param sources the buffers and typed ranges to copy
+ * @returns a reader you capture into and destroy
+ */
+export function batch<B extends Record<string, Entry>>(
+  root: TgpuRoot,
+  sources: B,
+  options: Options = {},
+): Readback<Values<B>> {
+  let size = 0;
+  const parts = Object.entries(sources).map(([name, entry]) => {
+    const part =
+      'source' in entry ? partOf(root, entry.source, entry, size) : partOf(root, entry, {}, size);
+    size += part.size;
+    return { name, ...part };
+  });
+  if (size === 0) throw new RangeError('A readback batch needs at least one buffer.');
+
+  return createReader(
+    root,
+    size,
+    options,
+    (encoder, staged) => {
+      for (const part of parts) part.record(encoder, staged);
+    },
+    (mapped) =>
+      Object.fromEntries(parts.map(({ name, read }) => [name, read(mapped)])) as Values<B>,
+  );
+}
+
+function createReader<T>(
+  root: TgpuRoot,
+  size: number,
+  options: Options,
+  record: (encoder: GPUCommandEncoder, staged: GPUBuffer) => void,
+  decode: (mapped: ArrayBuffer) => T,
 ): Readback<T> {
-  const { staging: slots = 3, hz, bytes = false } = options;
+  const { staging: slots = 3, hz } = options;
   if (!Number.isInteger(slots) || slots < 1) {
     throw new RangeError(`staging must be an integer above 0, got ${slots}.`);
   }
-  let range: { offset: number; size: number } | undefined;
-  if (bytes && (options.offset !== undefined || options.size !== undefined)) {
-    const whole = d.sizeOf(source.dataType);
-    const { offset = 0, size = whole - offset } = options;
-    if (offset % 4 !== 0 || size % 4 !== 0 || offset < 0 || size <= 0 || offset + size > whole) {
-      throw new RangeError(
-        `The readback's \`offset\` and \`size\` must be multiples of 4 bytes and fit in the ${whole}-byte buffer. Use an offset of at least 0 and a size above 0. Got offset ${offset} and size ${size}.`,
-      );
-    }
-    range = { offset, size };
-  }
-
-  const decode = (options.decode ??
-    (bytes ? (copied: ArrayBuffer) => copied.slice(0) : (value: unknown) => value)) as (
-    stored: unknown,
-  ) => T;
   const rate = hz === undefined ? undefined : cadence({ hz });
 
   let latest: T | undefined;
@@ -164,8 +262,12 @@ export function create<S extends d.AnyWgslData, T>(
   let latestSequence = -1;
   let takenSequence = -1;
   let sequence = 0;
-  let epoch = 0;
+  // The first copy recorded after the last reset, and after one waiting for its submit
+  let valid = 0;
+  let resetting = 0;
   let requested = false;
+  // Whether a scheduled copy was discarded, so the next capture is due early
+  let retry = false;
   let destroyed = false;
   // Count frame time even when captures are skipped
   let counted = 0;
@@ -174,8 +276,7 @@ export function create<S extends d.AnyWgslData, T>(
   const waiting: Reader<T>[] = [];
 
   const copies = Array.from({ length: slots }, (): Copy<T> => ({
-    epoch: 0,
-    sequence: 0,
+    sequence: -1,
     frame: -1,
     requested: false,
     readers: [],
@@ -186,18 +287,17 @@ export function create<S extends d.AnyWgslData, T>(
     copy.readers.length = 0;
   };
 
-  const ring = staging<S, unknown>(root, {
-    schema: source.dataType,
+  const ring = staging(root, {
+    size,
     slots,
-    bytes,
-    range,
+    record,
 
-    read(i, stored) {
+    read(i, mapped) {
       const copy = copies[i];
-      if (copy.epoch !== epoch) return;
+      if (copy.sequence < valid) return;
 
-      const value = decode(stored);
-      if (destroyed || copy.epoch !== epoch) return;
+      const value = decode(mapped);
+      if (destroyed || copy.sequence < valid) return;
       if (copy.sequence > latestSequence) {
         latest = value;
         latestFrame = copy.frame;
@@ -218,11 +318,20 @@ export function create<S extends d.AnyWgslData, T>(
       const copy = copies[i];
       handBack(copy);
       // A copy from before a reset was not going to count, so there is nothing to recapture
-      if (copy.epoch !== epoch) return;
+      if (copy.sequence < valid) return;
       if (copy.requested) requested = true;
-      rate?.reset();
+      retry = rate !== undefined;
     },
   });
+
+  const reset = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'discarded') return;
+    valid = resetting;
+    retry = false;
+    latest = undefined;
+    latestFrame = -1;
+    for (const copy of copies) if (copy.sequence < valid) handBack(copy);
+  };
 
   const destroy = () => {
     if (destroyed) return;
@@ -268,28 +377,30 @@ export function create<S extends d.AnyWgslData, T>(
       const i = ring.take(frame);
       if (i < 0) return;
 
-      const scheduled = rate !== undefined && rate.due(frame.time - counted);
-      counted = frame.time;
-      if (!scheduled && !requested && waiting.length === 0) return;
+      let scheduled = rate !== undefined;
+      if (rate && 'encoder' in frame) {
+        scheduled = rate.due(Math.max(0, frame.time - counted));
+        counted = frame.time;
+      }
+      if (!scheduled && !retry && !requested && waiting.length === 0) return;
 
+      ring.copy(frame, i);
       const copy = copies[i];
-      copy.epoch = epoch;
       copy.sequence = sequence++;
-      copy.frame = frame.index;
+      copy.frame = ring.index;
       copy.requested = requested;
-      requested = false;
+      requested = retry = false;
 
       for (let k = 0; k < waiting.length; k++) copy.readers.push(waiting[k]);
       waiting.length = 0;
-
-      ring.copy(frame, i, source);
     },
 
-    reset() {
-      epoch += 1;
-      latest = undefined;
-      latestFrame = -1;
-      for (const copy of copies) handBack(copy);
+    pump: ring.pump,
+
+    reset(frame) {
+      resetting = sequence;
+      if (frame) onSettle(frame, reset);
+      else reset();
     },
 
     destroy,

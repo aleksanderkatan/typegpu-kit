@@ -146,7 +146,7 @@ if (menu.occlusion) prepass.record(frame, shapes);
 occlusion.record(frame);
 ```
 
-A resize while it is off clears the new output once.
+A resize while it is off gives you a new output to clear. If you discard a frame that records the clear, the next `record(frame)` tries again.
 
 ## Resizing
 

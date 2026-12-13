@@ -8,7 +8,7 @@ const kit = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const CONTRACT: Record<string, readonly [file: string, ...names: string[]]> = {
   frames: ['frames.ts', 'Frames', 'create', 'encoderOf', 'dtOf'],
-  Frame: ['frames.ts', 'Frame'],
+  Frame: ['frames.ts', 'Outcome', 'Frame'],
   owner: ['owner.ts', 'Owner', 'owner'],
   Inject: ['inject.ts', 'Inject'],
   Injectable: ['inject.ts', 'Injectable'],

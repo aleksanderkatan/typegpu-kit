@@ -7,7 +7,8 @@ import {
   type TgpuCommandEncoder,
   type TgpuRoot,
 } from 'typegpu';
-import { encoderOf, type Frame } from './frames.ts';
+import { onSettle } from './encoderSubmit.ts';
+import { encoderOf, type Frame, type Outcome } from './frames.ts';
 import type { Inject } from './inject.ts';
 import { create as createReadback } from './readback.ts';
 
@@ -53,7 +54,7 @@ export interface Counters<K extends string> extends Disposable {
   take(): Counts<K> | undefined;
   /**
    * Resets all counters to 0, recorded into `target`, a frame or an encoder. Record before the
-   * passes that add.
+   * passes that add. A frame drops earlier reads when its encoder submits.
    */
   clear(target: Frame | TgpuCommandEncoder): void;
   /** Destroys the counters and readback. */
@@ -111,6 +112,9 @@ export function create<const K extends string>(
   const gains = Object.fromEntries(names.map((name) => [name, 0])) as Record<K, number>;
   const totals = Object.fromEntries(names.map((name) => [name, 0])) as Record<K, number>;
   let cleared: Frame | undefined;
+  const restart = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'submitted') seen.fill(0);
+  };
 
   const destroy = () => {
     countersBuffer.destroy();
@@ -154,8 +158,8 @@ export function create<const K extends string>(
 
     clear(target) {
       countersBuffer.clear(encoderOf(target));
-      result.reset();
-      seen.fill(0);
+      result.reset('encoder' in target ? target : undefined);
+      onSettle(target, restart);
     },
 
     destroy,

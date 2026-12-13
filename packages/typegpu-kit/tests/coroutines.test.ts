@@ -155,7 +155,13 @@ describe('coroutines.create', () => {
 
   it('fails a throwing coroutine alone and keeps rendering', () => {
     const errors: unknown[] = [];
-    const { scheduler, log, timeline, note, step } = setup({ onError: (e) => errors.push(e) });
+    const { scheduler, log, timeline, note, step } = setup(
+      { onError: (e) => errors.push(e) },
+      (frame, run) => {
+        run();
+        frame.encoder.beginComputePass().end();
+      },
+    );
 
     function* healthy() {
       for (let i = 0; i < 3; i++) {

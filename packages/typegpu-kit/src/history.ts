@@ -21,8 +21,8 @@ import {
   type TgpuRoot,
   type UniformFlag,
 } from 'typegpu';
-import { afterEncoderSubmit } from './encoderSubmit.ts';
-import type { Frame } from './frames.ts';
+import { onSettle } from './encoderSubmit.ts';
+import type { Frame, Outcome } from './frames.ts';
 import { byStage } from './inject.ts';
 
 /** Selects which frame resolved code reads. `previously` resolves code with `'previous'`. */
@@ -162,10 +162,10 @@ export function create<T extends d.AnyWgslData, U extends Usage>(
   let uploaded = 0;
   let recorded = 0;
   let landed = 0;
-  // The encoder whose copy reads `staged`, until it submits
+  // The encoder whose copy reads `staged`, until it settles
   let reader: TgpuCommandEncoder | undefined;
-  const submitted = () => {
-    landed = recorded;
+  const settle = (outcome: Outcome = 'submitted') => {
+    if (outcome === 'submitted') landed = recorded;
     reader = undefined;
   };
 
@@ -192,7 +192,7 @@ export function create<T extends d.AnyWgslData, U extends Usage>(
       reader = encoder;
       current.copyFrom(staged as never, encoder);
       recorded = uploaded;
-      afterEncoderSubmit(frame, submitted);
+      onSettle(frame, settle);
     },
 
     destroy,

@@ -55,49 +55,29 @@ describe('history', () => {
       .run(0);
   });
 
-  it('keeps a write for the next frame when the frame that copied it does not submit', () => {
+  it('keeps what an early submit sent, and retries what a failed frame dropped', () => {
     const recording = recordingRoot();
     const { root } = recording;
     const state = history.create(root, d.f32, { usage: 'uniform' });
-    let failing = true;
-    const loop = frames.create(root, (frame) => {
-      state.record(frame);
-      if (failing) throw new Error('frame');
-    });
-
-    state.write(5);
-    expect(() => loop.run(0)).toThrow('frame');
-    failing = false;
-    loop.run(0);
-
-    expect(floatsOf(recording, root.unwrap(state.current))).toEqual([5]);
-  });
-
-  it('keeps what an early submit sent when its frame then throws', () => {
-    const recording = recordingRoot();
-    const { root } = recording;
-    const state = history.create(root, d.f32, { usage: 'uniform' });
-    const moved = root.createBuffer(d.f32, 9);
-    const values = () =>
-      [state.current, state.previous].flatMap((buffer) => floatsOf(recording, root.unwrap(buffer)));
+    const now = () => floatsOf(recording, root.unwrap(state.current))[0];
     let failing = true;
     const loop = frames.create(root, (frame) => {
       state.record(frame);
       if (!failing) return;
-      // A kernel moves the state after its copy, then the frame sends both and throws
-      root
-        .unwrap(frame.encoder)
-        .copyBufferToBuffer(root.unwrap(moved), 0, root.unwrap(state.current), 0, 4);
+      state.write(2);
+      state.record(frame); // its encoder still reads the first write
       frame.submit();
+      expect(now()).toBe(1);
+      state.record(frame);
       throw new Error('frame');
     });
 
-    state.write(5);
+    state.write(1);
     expect(() => loop.run(0)).toThrow('frame');
+    expect(now()).toBe(1);
     failing = false;
     loop.run(0);
-
-    expect(values()).toEqual([9, 9]);
+    expect(now()).toBe(2);
   });
 
   it('keeps a write made after record out of the recorded frame, and allocates nothing for it', () => {

@@ -17,8 +17,8 @@ import {
   type TgpuRoot,
   type TgpuUniform,
 } from 'typegpu';
-import { afterEncoderSubmit } from '../encoderSubmit.ts';
-import { encoderOf, type Frame } from '../frames.ts';
+import { onSettle } from '../encoderSubmit.ts';
+import { encoderOf, type Frame, type Outcome } from '../frames.ts';
 import { fitRegion, within, type FloatTexture, type Rendered, type Source } from './post.ts';
 import { sourceOf } from './source.ts';
 
@@ -596,8 +596,8 @@ export function create(root: TgpuRoot, options: Options): Taa {
   // A resolve whose encoder never submits wrote no history, so the next one starts where it did
   const start = { parity: 0, index: 0, fresh: true };
   let unsent = false;
-  const sent = () => {
-    unsent = false;
+  const settle = (outcome: Outcome = 'submitted') => {
+    unsent = outcome === 'discarded';
   };
   const measured = { width: 0, height: 0, valid: -1, phases: COUNT };
   const fitted = [0, 0];
@@ -622,6 +622,8 @@ export function create(root: TgpuRoot, options: Options): Taa {
       measured.height = height;
       measured.valid = valid;
     }
+    // After any resize, so a discarded one starts afresh again
+    start.fresh = fresh;
     fresh = false;
   };
 
@@ -676,9 +678,8 @@ export function create(root: TgpuRoot, options: Options): Taa {
       }
       start.parity = parity;
       start.index = index;
-      start.fresh = fresh;
       unsent = 'encoder' in target;
-      if ('encoder' in target) afterEncoderSubmit(target, sent);
+      onSettle(target, settle);
 
       latest = source.output;
       const encoder = encoderOf(target);

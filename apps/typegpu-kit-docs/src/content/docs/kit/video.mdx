@@ -41,7 +41,8 @@ const loop = frames.create(root, (frame) => {
 });
 ```
 
-- Compare `feed.frames` with the last frame's count to run work only on new pictures, such as a model or a comparison with the previous frame.
+- Read `feed.frames` and `feed.time` after `update` to see the picture you just recorded. If the frame is discarded, both revert and the next `update` tries again. With a bare encoder, `record` updates both immediately.
+- To detect a new picture while recording, use the return value of a live view's `update`.
 - `feed.frameSize` tells a portrait camera from a landscape one.
 - Match a model's result to the frame it saw with `feed.time`.
 

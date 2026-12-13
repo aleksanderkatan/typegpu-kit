@@ -206,7 +206,7 @@ describe('taa', () => {
   });
 
   it('continues from the last resolve that submitted, after a frame that throws', () => {
-    const { recording, root, aa, offset } = setup();
+    const { recording, root, size, screen, aa, offset } = setup();
     const clean = setup();
     clean.frame();
     let fail: 'before submit' | 'after submit' | undefined = 'before submit';
@@ -232,6 +232,15 @@ describe('taa', () => {
     loop.run(2);
     expect([stateOf(recording).valid, aa.output]).toEqual([1, first]);
     expect(sent).not.toBe(first);
+
+    // A resize that never submits leaves new textures without history
+    size.width = 80;
+    screen.fit();
+    fail = 'before submit';
+    expect(() => loop.run(3)).toThrow('lost');
+    fail = undefined;
+    loop.run(3);
+    expect(stateOf(recording)).toEqual({ region: [80, 32], valid: 0 });
   });
 
   it('moves the scene’s vertices by eight offsets under a pixel in turn, and by none while off', () => {

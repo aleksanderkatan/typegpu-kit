@@ -19,7 +19,7 @@ it('is inert without timestamp queries', () => {
   expect(scene.ms).toBeUndefined();
   expect(timer.frame.ms).toBeUndefined();
   expect([scene.count, scene.last, timer.frame.count]).toEqual([0, undefined, 0]);
-  expect(log.events).toEqual(['submit']);
+  expect(log.events).toEqual([]);
 });
 
 it('makes timers up to its capacity, told apart by identity, not name', () => {
@@ -76,42 +76,7 @@ it('gives each timer two queries and resolves only frames that recorded a pass',
     'resolve-queries',
     'copy-buffer',
     'submit',
-    'submit',
   ]);
-});
-
-it('records once a frame, however often capture is called', () => {
-  const { root, log } = recordingRoot({ features: ['timestamp-query'] });
-  const timer = profiler.create(root);
-  const scene = timer.timer('scene');
-  const post = timer.timer('post');
-
-  const loop = frames.create(root, (frame) => {
-    frame.encoder.beginComputePass({ timestampWrites: scene.writes() }).end();
-    timer.capture(frame);
-    frame.encoder.beginComputePass({ timestampWrites: post.writes() }).end();
-    timer.capture(frame);
-  });
-
-  loop.run(0);
-
-  expect(log.events.filter((e) => e === 'copy-buffer')).toHaveLength(1);
-});
-
-it('copies into as many staging buffers as it has slots before a frame goes untimed', () => {
-  const { root, log } = recordingRoot({ features: ['timestamp-query'] });
-  const timer = profiler.create(root, { staging: 2 });
-  const scene = timer.timer('scene');
-
-  const loop = frames.create(root, (frame) => {
-    frame.encoder.beginComputePass({ timestampWrites: scene.writes() }).end();
-    timer.capture(frame);
-  });
-
-  // The maps land after a task, so every slot is still mapping by the third frame.
-  for (let i = 0; i < 3; i++) loop.run(i);
-
-  expect(log.events.filter((e) => e === 'copy-buffer')).toHaveLength(2);
 });
 
 it('times passes from their timestamps without BigInts, and hands every sample on', async () => {
@@ -349,6 +314,35 @@ it('drops timestamps a frame left before it threw, and captures nothing once des
   const before = log.events.length;
   await run(2);
   expect(log.events.slice(before)).toEqual(['begin-compute', 'end-compute', 'submit']);
+});
+
+it('times a raw encoder once pumped, and drops what was discarded or found no free buffer', async () => {
+  const { root, bytes, log } = recordingRoot({ features: ['timestamp-query'] });
+  const created = vi.spyOn(root.device, 'createBuffer');
+  const gpu = profiler.create(root, { staging: 1, skip: 0 });
+  const [scene, skipped] = [gpu.timer('scene'), gpu.timer('skipped')];
+  const resolved = created.mock.results.find(
+    ({ value }) => value.usage & GPUBufferUsage.QUERY_RESOLVE,
+  )!.value;
+  new Uint32Array(bytes(resolved).buffer).set([0, 0, 1_000_000, 0, 0, 0, 2_000_000, 0]);
+  const capture = (timer: profiler.Timer) => {
+    const encoder = root.createCommandEncoder();
+    timer.writes();
+    gpu.capture(encoder);
+    gpu.capture(encoder);
+    encoder.submit();
+  };
+
+  capture(skipped);
+  expect(() => capture(skipped)).toThrow(/pump/);
+  gpu.pump('discarded');
+  capture(scene);
+  gpu.pump();
+  capture(skipped); // the one buffer is still mapping
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect([scene.count, scene.lastFrame, skipped.count]).toEqual([1, 1, 0]);
+  expect(log.events.filter((event) => event === 'copy-buffer')).toHaveLength(2);
 });
 
 it('splits writes between a first and a last pass, the same objects for the same writes', () => {

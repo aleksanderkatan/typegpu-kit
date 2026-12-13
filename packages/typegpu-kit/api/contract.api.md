@@ -20,12 +20,15 @@ export declare const encoderOf: (target: Frame | TgpuCommandEncoder) => TgpuComm
 
 export declare const dtOf: (target: Frame | TgpuCommandEncoder, dt?: number) => number;
 
+export type Outcome = 'submitted' | 'discarded';
+
 export interface Frame {
     readonly encoder: TgpuCommandEncoder;
     readonly time: number;
     readonly dt: number;
     readonly index: number;
     afterSubmit(callback: () => void): void;
+    onSettle?(callback: (outcome: Outcome) => void): void;
     submit(): void;
 }
 ```

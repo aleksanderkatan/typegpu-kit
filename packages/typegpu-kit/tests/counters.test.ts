@@ -55,20 +55,34 @@ describe('counters', () => {
     expect(contacts.take()).toEqual({ stomps: 5, hurts: 0 });
   });
 
-  it('starts again from 0 at a clear, and drops what was read before it', async () => {
+  it('starts again from 0 once a clear submits, counting a capture made after it', async () => {
     const { root, contacts, count, run } = setup();
     count(9, 9);
     await run();
     expect(contacts.take()).toEqual({ stomps: 9, hurts: 9 });
 
+    let discard = true;
+    const clearing = frames.create(root, (frame) => {
+      contacts.clear(frame);
+      contacts.capture(frame);
+      if (discard) throw new Error('dropped');
+    });
+    expect(() => clearing.run(0)).toThrow('dropped');
+    expect(contacts.latest).toEqual({ stomps: 9, hurts: 9 });
+    count(12, 9);
+    await run();
+    expect(contacts.take()).toEqual({ stomps: 3, hurts: 0 });
+
+    discard = false;
+    clearing.run(1);
+    clearing.run(2);
+    expect(contacts.latest).toBeUndefined();
+    await settle();
+    expect(contacts.take()).toEqual({ stomps: 0, hurts: 0 });
+
     const encoder = root.createCommandEncoder();
     contacts.clear(encoder);
-    encoder.submit();
     expect(contacts.latest).toBeUndefined();
-
-    count(1, 0);
-    await run();
-    expect(contacts.take()).toEqual({ stomps: 1, hurts: 0 });
   });
 
   it('copies at its rate, and creates nothing in a steady frame', async () => {

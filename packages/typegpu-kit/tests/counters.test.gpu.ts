@@ -24,7 +24,7 @@ it('counts what kernels add across workgroups, and reports the gains a frame or 
 
   let clearing = false;
   const loop = frames.create(root, (frame: Frame) => {
-    if (clearing) tally.clear(frame.encoder);
+    if (clearing) tally.clear(frame);
     clearing = false;
 
     const pass = frame.encoder.beginComputePass();

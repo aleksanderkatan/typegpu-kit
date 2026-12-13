@@ -1,3 +1,4 @@
+import type { Frame } from '../src/frames.ts';
 import type { TgpuRoot } from 'typegpu';
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { local, stage, watch, type Scene } from '../src/hosting.ts';
@@ -343,7 +344,8 @@ describe('stage', () => {
     const { root, log, surface } = staging();
     const onError = vi.fn();
     let broken = false;
-    const frame = () => {
+    const frame = ({ encoder }: Frame) => {
+      encoder.beginComputePass().end();
       if (broken) throw new Error('frame');
     };
     const staged = await stage(root, surface, () => ({ frame }), undefined, {

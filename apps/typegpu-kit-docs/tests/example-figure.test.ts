@@ -273,7 +273,7 @@ describe('the loupe', () => {
     // Smaller than the square, a source draws nothing.
     const small = offscreenSurface(root, { width: 8, height: 8, format: 'bgra8unorm' });
     const smallLoop = frames.create(root, (frame) => lens.draw(frame, small.texture, target, 4, 4));
-    expect(recorded(log, () => smallLoop.run(0))).toEqual(['submit']);
+    expect(recorded(log, () => smallLoop.run(0))).toEqual([]);
     small.destroy();
 
     loop.destroy();

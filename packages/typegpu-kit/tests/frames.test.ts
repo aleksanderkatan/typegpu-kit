@@ -1,21 +1,32 @@
-import { describe, expect, it } from 'vitest';
+import type { TgpuCommandEncoder } from 'typegpu';
+import { describe, expect, it, vi } from 'vitest';
+import { onSettle } from '../src/encoderSubmit.ts';
 import { type Frame } from '../src/frames.ts';
 import { frames } from '../src/index.ts';
 import { recordingRoot } from '../src/testing.ts';
 
+const refuses = (frame: Required<Frame>) => {
+  const uses = [
+    () => frame.encoder,
+    () => frame.submit(),
+    () => frame.onSettle(() => {}),
+    () => frame.afterSubmit(() => {}),
+  ];
+  for (const use of uses) expect(use).toThrow('while its frame is recording');
+};
+
 describe('frames.create', () => {
-  it('submits one encoder per frame and advances the clock only on submission', () => {
+  it('submits one encoder per frame that reads it, and advances the clock on idle ones too', () => {
     const { root, log } = recordingRoot();
     const seen: Pick<Frame, 'time' | 'dt' | 'index'>[] = [];
-    const loop = frames.create(root, ({ time, dt, index }) => {
-      seen.push({ time, dt, index });
+    const loop = frames.create(root, (frame) => {
+      seen.push({ time: frame.time, dt: frame.dt, index: frame.index });
+      if (frame.index !== 1) frame.encoder.beginComputePass().end();
     });
 
-    expect(loop.run(10)).toBe(true);
-    expect(loop.run(10.5)).toBe(true);
-    expect(loop.run(11.25)).toBe(true);
+    for (const time of [10, 10.5, 11.25]) expect(loop.run(time)).toBe(true);
 
-    expect(log.submissions).toBe(3);
+    expect(log.submissions).toBe(2);
     expect(seen).toEqual([
       { time: 0, dt: 0, index: 0 },
       { time: 0.5, dt: 0.5, index: 1 },
@@ -23,239 +34,152 @@ describe('frames.create', () => {
     ]);
   });
 
-  it('drops a frame whose recorder throws', () => {
-    const { root, log } = recordingRoot();
-    let fail = true;
-    const indices: number[] = [];
-    const loop = frames.create(root, ({ index }) => {
-      if (fail) throw new Error('recording failed');
-      indices.push(index);
+  it('rejects nested frames and time running backwards', () => {
+    const { root } = recordingRoot();
+    const loop = frames.create(root, () => {
+      expect(() => loop.run(3)).toThrow('inside another frame');
     });
-
-    expect(() => loop.run(1)).toThrow('recording failed');
-    fail = false;
     loop.run(2);
-
-    expect(log.submissions).toBe(1);
-    expect(indices).toEqual([0]);
+    expect(() => loop.run(1)).toThrow(RangeError);
+    expect(() => loop.run(Number.NaN)).toThrow(RangeError);
   });
 
-  it('rejects asynchronous recorders, nested frames and time running backwards', () => {
-    const { root, log } = recordingRoot();
-
-    const asyncFrames = frames.create(root, (async () => {}) as () => void);
-    expect(() => asyncFrames.run(0)).toThrow('synchronous');
-
-    const nested = frames.create(root, () => {
-      nested.run(1);
-    });
-    expect(() => nested.run(0)).toThrow('inside another frame');
-
-    const ordered = frames.create(root, () => {});
-    ordered.run(2);
-    expect(() => ordered.run(1)).toThrow(RangeError);
-    expect(() => ordered.run(Number.NaN)).toThrow(RangeError);
-    expect(log.submissions).toBe(1);
-  });
-
-  it('stops submitting after destroy, including from inside a recorder', () => {
-    const { root, log } = recordingRoot();
-    const loop = frames.create(root, ({ index }) => {
-      if (index === 1) loop.destroy();
-    });
-
-    expect(loop.run(0)).toBe(true);
-    expect(loop.run(1)).toBe(false);
-    expect(loop.run(2)).toBe(false);
-    expect(log.submissions).toBe(1);
-  });
-
-  it('runs after-submit callbacks once, after the submit, in order', () => {
+  it.each<[string, (encoder: TgpuCommandEncoder) => unknown]>([
+    ['synchronous', () => Promise.resolve()],
+    [
+      'record failed',
+      () => {
+        throw new Error('record failed');
+      },
+    ],
+    [
+      'submit failed',
+      (encoder) => {
+        vi.spyOn(encoder, 'submit').mockImplementation(() => {
+          throw new Error('submit failed');
+        });
+      },
+    ],
+  ])('discards a frame that throws “%s”, then counts the next one', (message, fail) => {
     const { root, log } = recordingRoot();
     const calls: string[] = [];
-    const first = () => calls.push(`first ${log.submissions}`);
-    const second = () => calls.push(`second ${log.submissions}`);
-
+    let failing = true;
     const loop = frames.create(root, (frame) => {
-      frame.afterSubmit(first);
-      frame.afterSubmit(second);
+      frame.onSettle((outcome) => calls.push(`${frame.index} ${outcome}`));
+      frame.afterSubmit(() => calls.push('finished'));
+      const { encoder } = frame;
+      if (failing) return fail(encoder) as void;
     });
 
-    loop.run(0);
-    loop.run(1);
-
-    expect(calls).toEqual(['first 1', 'second 1', 'first 2', 'second 2']);
+    expect(() => loop.run(0)).toThrow(message);
+    expect([calls, loop.seconds, log.submissions]).toEqual([['0 discarded'], undefined, 0]);
+    failing = false;
+    expect(loop.run(1)).toBe(true);
+    expect(calls).toEqual(['0 discarded', '0 submitted', 'finished']);
   });
 
-  it('drops after-submit callbacks of frames that are not submitted', () => {
-    const { root } = recordingRoot();
-    let calls = 0;
-    const callback = () => calls++;
-    let mode: 'throw' | 'destroy' = 'throw';
-
-    const loop = frames.create(root, (frame) => {
-      frame.afterSubmit(callback);
-      if (mode === 'throw') throw new Error('recording failed');
-      loop.destroy();
-    });
-
-    expect(() => loop.run(0)).toThrow('recording failed');
-    mode = 'destroy';
-    expect(loop.run(1)).toBe(false);
-    expect(calls).toBe(0);
-  });
-
-  it('makes a new frame per run, and a kept frame can’t add callbacks to a later one', () => {
-    const { root } = recordingRoot();
-    const seen: Frame[] = [];
-    let calls = 0;
-    const callback = () => calls++;
-
-    const loop = frames.create(root, (frame) => {
-      if (seen.length > 0) {
-        expect(() => seen[0].afterSubmit(callback)).toThrow('while its frame is recording');
-      }
-      seen.push(frame);
-    });
-
-    loop.run(0);
-    loop.run(1);
-
-    expect(seen[0]).not.toBe(seen[1]);
-    expect(calls).toBe(0);
-  });
-
-  it('runs every after-submit callback before rethrowing, and still counts the frame', () => {
+  it('submits nothing once destroyed in a recorder, but counts a frame whose hook destroys it', () => {
     const { root, log } = recordingRoot();
-    let reached = false;
-    const indices: number[] = [];
+    const settled = vi.fn();
+    const recorded = frames.create(root, (frame) => {
+      frame.onSettle(settled);
+      void frame.encoder;
+      recorded.destroy();
+    });
+    expect([recorded.run(0), recorded.run(1), log.submissions]).toEqual([false, false, 0]);
+    expect(settled.mock.calls).toEqual([['discarded']]);
 
+    const sent = frames.create(root, (frame) => frame.onSettle(() => sent.destroy()));
+    expect([sent.run(0), sent.seconds, sent.run(1)]).toEqual([true, 0, false]);
+  });
+
+  it('throws what a settling hook throws, beside the recorder’s own error', () => {
+    const loop = frames.create(recordingRoot().root, (frame) => {
+      frame.onSettle(() => {
+        throw new Error('hook');
+      });
+      throw new Error('recorder');
+    });
+    expect(() => loop.run(0)).toThrow(
+      expect.objectContaining({ errors: [new Error('recorder'), new Error('hook')] }),
+    );
+  });
+
+  it('runs every after-submit callback after the last submit before rethrowing, and still counts', () => {
+    const { root, log } = recordingRoot();
+    const calls: string[] = [];
     const loop = frames.create(root, (frame) => {
-      indices.push(frame.index);
       if (frame.index > 0) return;
-
-      frame.afterSubmit(() => {
-        throw new Error('first');
-      });
-      frame.afterSubmit(() => {
-        throw new Error('second');
-      });
-      frame.afterSubmit(() => {
-        reached = true;
-      });
+      for (const name of ['first', 'second']) {
+        frame.afterSubmit(() => {
+          calls.push(`${name} ${log.submissions}`);
+          throw new Error(name);
+        });
+      }
+      frame.encoder.beginComputePass().end();
+      frame.submit();
+      frame.encoder.beginComputePass().end();
     });
 
     expect(() => loop.run(0)).toThrow(AggregateError);
-    expect(reached).toBe(true);
     expect(loop.run(1)).toBe(true);
-    expect(indices).toEqual([0, 1]);
-    expect(log.submissions).toBe(2);
+    expect(calls).toEqual(['first 2', 'second 2']);
   });
 });
 
 describe('frame.submit', () => {
-  it('submits what is recorded so far into a fresh encoder, and the loop submits the rest', () => {
+  it('sends what is recorded so far into a fresh encoder, and keeps it when the frame fails', () => {
     const { root, log } = recordingRoot();
-    const encoders: unknown[] = [];
-
-    const loop = frames.create(root, (frame) => {
-      encoders.push(frame.encoder);
-      frame.encoder.beginComputePass().end();
-      frame.submit();
-
-      encoders.push(frame.encoder);
-      frame.encoder.beginComputePass().end();
-    });
-
-    loop.run(0);
-
-    expect(log.events).toEqual([
-      'begin-compute',
-      'end-compute',
-      'submit',
-      'begin-compute',
-      'end-compute',
-      'submit',
-    ]);
-    expect(encoders[1]).not.toBe(encoders[0]);
-  });
-
-  it('counts one submit per call, sends no empty command buffer, and keeps one clock tick', () => {
-    const { root, log } = recordingRoot();
-    const indices: number[] = [];
-
-    const loop = frames.create(root, (frame) => {
-      indices.push(frame.index);
-      for (let step = 0; step < 3; step++) {
-        frame.encoder.beginComputePass().end();
-        frame.submit();
-      }
-    });
-
-    loop.run(0);
-    loop.run(1);
-
-    expect(log.submissions).toBe(6);
-    expect(indices).toEqual([0, 1]);
-  });
-
-  it('runs after-submit callbacks after the frame’s last submit', () => {
-    const { root, log } = recordingRoot();
-    const calls: number[] = [];
-    const callback = () => calls.push(log.submissions);
-
-    const loop = frames.create(root, (frame) => {
-      frame.afterSubmit(callback);
-      frame.submit();
-      frame.encoder.beginComputePass().end();
-    });
-
-    loop.run(0);
-
-    expect(calls).toEqual([2]);
-  });
-
-  it('keeps what it sent when the recorder throws later, but the frame doesn’t count', () => {
-    const { root, log } = recordingRoot();
+    const calls: string[] = [];
     let fail = true;
-    let calls = 0;
-    const callback = () => calls++;
-    const indices: number[] = [];
-
     const loop = frames.create(root, (frame) => {
-      indices.push(frame.index);
-      frame.afterSubmit(callback);
+      const first = frame.encoder;
+      first.beginComputePass().end();
+      frame.onSettle((outcome) => calls.push(`first ${outcome}`));
       frame.submit();
-      if (fail) throw new Error('recording failed');
+      if (!fail) return; // no empty command buffer follows
+      expect(frame.encoder).not.toBe(first);
+      frame.onSettle((outcome) => calls.push(`second ${outcome}`));
+      throw new Error('recording failed');
     });
 
     expect(() => loop.run(0)).toThrow('recording failed');
-    expect(log.submissions).toBe(1);
-    expect(calls).toBe(0);
-
+    expect(calls).toEqual(['first submitted', 'second discarded']);
     fail = false;
-    loop.run(1);
-    expect(indices).toEqual([0, 0]);
-    expect(calls).toBe(1);
+    loop.run(0);
+    expect(log.events).toEqual([0, 1].flatMap(() => ['begin-compute', 'end-compute', 'submit']));
   });
 
-  it('throws outside its frame’s recording, and sends nothing once the loop is destroyed', () => {
+  it('refuses a kept frame and calls from a settling hook', () => {
     const { root, log } = recordingRoot();
-    let stale: Frame | undefined;
-
-    const kept = frames.create(root, (frame) => {
-      stale = frame;
+    const kept: Required<Frame>[] = [];
+    const loop = frames.create(root, (frame) => {
+      kept.forEach(refuses);
+      kept.push(frame);
+      frame.onSettle(() => refuses(frame));
     });
-    kept.run(0);
-    expect(() => stale!.submit()).toThrow('while its frame is recording');
-
-    const ended = frames.create(root, (frame) => {
-      frame.encoder.beginComputePass().end();
-      ended.destroy();
-      frame.submit();
-    });
-
-    expect(ended.run(0)).toBe(false);
-    expect(log.submissions).toBe(1);
+    loop.run(0);
+    loop.run(1);
+    expect(log.submissions).toBe(0);
   });
+});
+
+it('settles a custom frame through afterSubmit, and an encoder alone at once', () => {
+  const { root } = recordingRoot();
+  const encoder = root.createCommandEncoder();
+  const hooks: (() => void)[] = [];
+  const custom: Frame = {
+    encoder,
+    time: 0,
+    dt: 0,
+    index: 0,
+    afterSubmit: (callback) => void hooks.push(callback),
+    submit: () => encoder.submit(),
+  };
+  const settled = vi.fn();
+  onSettle(custom, settled);
+  expect(settled).not.toHaveBeenCalled();
+  expect(hooks).toEqual([settled]); // the callback itself, so a steady frame allocates nothing
+  onSettle(encoder, settled);
+  expect(settled.mock.calls).toEqual([[]]);
 });

@@ -4,10 +4,10 @@ import * as targets from '../targets.ts';
 import { type Part as BindingPart } from '../bindings.ts';
 import { type CpuRay, type CpuView } from '../cameras.ts';
 import { type Drawn } from '../passes.ts';
-import { type Frame } from '../frames.ts';
+import { type Frame, type Outcome } from '../frames.ts';
 import { type Inject } from '../inject.ts';
 import { type SizeSource } from '../targets.ts';
-import { afterEncoderSubmit } from '../encoderSubmit.ts';
+import { onSettle } from '../encoderSubmit.ts';
 import { untimedFrame, type TimestampWrites } from '../profiler.ts';
 import { d, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
 import { shadowMap, shadowShape, shadowView, SunView } from './shared.ts';
@@ -656,11 +656,11 @@ export function createShadow(root: TgpuRoot, options: ShadowOptions, sunward: Fl
   };
 
   /** Keeps the layers recorded into the encoder that just submitted, drawn from `written`. */
-  const confirm = () => {
+  const confirm = (outcome: Outcome = 'submitted') => {
     for (let k = 0; k < count; k++) {
       if (!pending[k]) continue;
       pending[k] = 0;
-      if (raw[k]) continue;
+      if (raw[k] || outcome === 'discarded') continue;
       const at = k * STAMP;
       for (let i = 0; i < LIGHT; i++) drawnFrom[at + i] = written[i];
       for (let i = 0; i < CASCADE; i++)
@@ -809,7 +809,7 @@ export function createShadow(root: TgpuRoot, options: ShadowOptions, sunward: Fl
         if (!framed) raw[k] = 1;
         else if (kept) pending[k] = 1;
       }
-      if (kept) afterEncoderSubmit(frame, confirm);
+      if (kept) onSettle(frame, confirm);
 
       recording.clear = given.clear ?? true;
       recording.timestampWrites = given.timestampWrites;

@@ -35,7 +35,7 @@ it('sizes the drawing buffer from layout points and a capped pixel ratio', () =>
   expect(canvas.getContext('webgpu')?.canvas).toMatchObject({ width: 781, height: 1688 });
 });
 
-it('presents after each submitted frame that took the view, once', () => {
+it('presents once after a finished frame that took the view, even without commands', () => {
   const { root, log } = recordingRoot();
   const { canvas, context } = fakeCanvas();
   const surface = native.surface(root, canvas, { pixelRatio: 2, format: 'bgra8unorm' });
@@ -45,7 +45,7 @@ it('presents after each submitted frame that took the view, once', () => {
     if (!draw) return;
     surface.view(frame);
     surface.view(frame);
-    expect(log.submissions).toBe(frame.index);
+    expect(context.present).not.toHaveBeenCalled();
   });
 
   loop.run(0);
@@ -53,6 +53,7 @@ it('presents after each submitted frame that took the view, once', () => {
   loop.run(1);
 
   expect(context.present).toHaveBeenCalledTimes(1);
+  expect(log.submissions).toBe(0);
 });
 
 it('creates one view per canvas texture', () => {

@@ -247,7 +247,7 @@ describe('instances', () => {
     const listed = () => {
       const before = log.writes.length;
       const events = frame(() => things.flush());
-      expect(events).toEqual(['submit']);
+      expect(events).toEqual([]);
 
       return log.writes.slice(before).some((write) => write.buffer.label.endsWith('_listing'));
     };

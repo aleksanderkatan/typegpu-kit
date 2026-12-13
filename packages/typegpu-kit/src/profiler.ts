@@ -1,5 +1,5 @@
 import { d, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
-import { encoderOf, type Frame } from './frames.ts';
+import { encoderOf, type Frame, type Outcome } from './frames.ts';
 import { staging } from './staging.ts';
 
 /** Specifies timestamp writes for a pass descriptor or `pipeline.withTimestampWrites`. */
@@ -117,7 +117,7 @@ export interface Timing {
   readonly count: number;
   /** Reports the newest sample in milliseconds, or undefined before any samples. */
   readonly last: number | undefined;
-  /** Identifies the frame that `last` timed, or -1 before any samples. */
+  /** Gives the frame index or zero-based raw encoder number for `last`, or -1 before any samples. */
   readonly lastFrame: number;
 }
 
@@ -161,7 +161,9 @@ export interface Profiler extends Disposable {
    * Resolves the frame's timestamps and maps them after the submit. Call it after the timed passes.
    * A second call in the same frame, or a call after `destroy`, records nothing.
    */
-  capture(frame: Frame): void;
+  capture(frame: Frame | TgpuCommandEncoder): void;
+  /** Maps a raw encoder's capture after you submit it. Pass `'discarded'` if you abandon it. */
+  pump(outcome?: Outcome): void;
   /** Destroys the query set and buffers. */
   destroy(): void;
 }
@@ -276,10 +278,13 @@ export function create(root: TgpuRoot, options: Options = {}): Profiler {
   const timedFrame = new Float64Array(slots);
 
   const ring = available
-    ? staging<typeof Words, ArrayBuffer>(root, {
-        schema: Words,
+    ? staging(root, {
+        size: d.sizeOf(Words),
         slots,
-        bytes: true,
+        record(encoder, staged, size) {
+          encoder.resolveQuerySet(querySet!, 0, timers.length * 2, resolvedGpu!, 0);
+          encoder.copyBufferToBuffer(resolvedGpu!, 0, staged, 0, size);
+        },
 
         // Timestamps use u64 nanoseconds. Doubles represent them exactly up to 2^53 ns, about 104
         // days of GPU clock time, and round later values
@@ -383,22 +388,19 @@ export function create(root: TgpuRoot, options: Options = {}): Profiler {
 
     capture(frame) {
       if (!ring || destroyed) return;
-      const slot = ring.take(frame);
-
-      if (slot >= 0 && marks > 0) {
-        root
-          .unwrap(frame.encoder)
-          .resolveQuerySet(querySet!, 0, timers.length * 2, resolvedGpu!, 0);
-        ring.copy(frame, slot, resolved!, timers.length * 16);
-        timed[slot].set(sequence);
-        timedCount[slot] = marks;
-        timedFrame[slot] = frame.index;
-      }
-
+      const recorded = marks;
       used.fill(0);
       marks = 0;
+      const slot = ring.take(frame);
+      if (slot < 0 || recorded === 0) return;
+
+      ring.copy(frame, slot, timers.length * 16);
+      timed[slot].set(sequence);
+      timedCount[slot] = recorded;
+      timedFrame[slot] = ring.index;
     },
 
+    pump: ring?.pump ?? inert,
     destroy,
     [Symbol.dispose]: destroy,
   };

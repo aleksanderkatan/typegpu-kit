@@ -54,6 +54,12 @@ function* react() {
 
 </Rules>
 
+### With your own encoder
+
+Call `probe.capture(encoder)` after the pass that writes the buffer. After `encoder.submit()`, call `probe.pump()` to start the map. If you abandon the commands or submission throws, call `probe.pump('discarded')` to free the slot and retry waiting reads. A new capture on another encoder throws while a copy still needs a pump. With a kit frame, `capture(frame)` handles submission callbacks for you.
+
+Each distinct raw encoder you pass counts once towards `latestFrame`, starting at 0, even when the reader skips a copy. An encoder has no clock, so with `hz` every capture on one is due. Skip the call to copy less often.
+
 ## Reading
 
 - Reads return the buffer's value transformed by `decode`, if supplied. If `decode` throws, reads waiting on that copy fail with its error.
@@ -87,7 +93,9 @@ const field = readback.create(root, cells, {
 
 ### Reading a range
 
-With `bytes: true`, `offset` and `size` copy only that range of the buffer, such as one level of a packed map or a run of rows. Both count bytes and are multiples of 4; `size` defaults to the rest of the buffer. Each staging buffer holds only the range, and `decode` receives only its bytes. A range needs `bytes: true`, since part of a buffer is not a value of its schema.
+Use `as` to read a typed array or `bytes: true` to read bytes. Each staging buffer holds only the range. Each typed array owns a copy of the range, so you can keep it across captures.
+
+`offset` and `size` count bytes. Both must be multiples of 4 and of the array's element size. Omit `size` to read the rest of the buffer.
 
 ```ts twoslash
 import { d, tgpu } from 'typegpu';
@@ -97,8 +105,31 @@ const root = await tgpu.init();
 const heights = root.createBuffer(d.arrayOf(d.f32, 256 * 256 + 128 * 128)).$usage('storage');
 
 // The second level, after the first level's 256 × 256 floats
-const coarse = readback.create(root, heights, { bytes: true, offset: 256 * 256 * 4 });
-const level = new Float32Array(await coarse.next());
+const coarse = readback.create(root, heights, { as: Float32Array, offset: 256 * 256 * 4 });
+```
+
+## Reading several buffers together
+
+When a count and its rows must come from the same capture, use `readback.batch`. It records one copy per entry into one staging buffer and maps it once. A whole buffer gives its schema value. A range gives the typed array you name.
+
+```ts twoslash
+import { d, tgpu } from 'typegpu';
+import { readback } from '@typegpu/kit';
+const root = await tgpu.init();
+const count = root.createBuffer(d.u32);
+const heights = root.createBuffer(d.arrayOf(d.f32, 256));
+// ---cut---
+const probe = readback.batch(root, {
+  count,
+  row: { source: heights, as: Float32Array, offset: 64, size: 64 },
+});
+const pending = probe.next();
+const encoder = root.createCommandEncoder();
+probe.capture(encoder);
+encoder.submit();
+probe.pump();
+const result = await pending;
+probe.destroy();
 ```
 
 ## Rate
@@ -108,7 +139,7 @@ const level = new Float32Array(await coarse.next());
 ## Staleness
 
 - Call `reset()` after clearing a buffer or reloading a scene to discard earlier copies.
-- To restart counters, clear the buffer in the frame, before the passes that count, and `reset()`. Otherwise a copy made before the clear can land after it, and counters that take differences run backwards.
+- When you clear a buffer in a frame, call `reset(frame)` alongside the clear. It drops earlier copies only when the encoder submits. A later `capture(frame)` in that encoder still counts.
 - A late map never replaces a newer `latest`.
 - A promise that already resolved keeps its value, even if its coroutine resumes after a reset. Compare a held result with `latest`.
 - A table's changes reach the GPU at the first submit after its `flush`. Compare `latestFrame` with that frame's index when a value must be newer than a change.

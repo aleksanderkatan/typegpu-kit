@@ -53,7 +53,7 @@ The gate checks both sizes and rejects a module the skill never names, a `namesp
 
 Follow these rules when you add GPU functionality or change a public API. [How the kit works](apps/typegpu-kit-docs/src/content/docs/concepts/how-the-kit-works.mdx) teaches the same seven.
 
-1. The program owns the frame: the device, loop, encoder, passes and submit. Modules hold no frame state, encoder or pass, and never submit. A recording method takes the smallest piece of the frame it needs: the pass it adds to; `Frame | TgpuCommandEncoder`, through `encoderOf`, when it records passes or copies of its own; the `Frame` when it works after the submit; numbers for maths on the CPU. It reads `frame.encoder` on each call.
+1. The program owns the frame: the device, loop, encoder, passes and submit. Modules hold no frame state, encoder or pass, and never submit. A recording method takes the smallest piece of the frame it needs: the pass it adds to; `Frame | TgpuCommandEncoder`, through `encoderOf`, when it records passes or copies of its own; the `Frame` when it works after the submit, or an encoder whose submit you report with `pump`; numbers for maths on the CPU. It reads `frame.encoder` on each call.
 2. A module is a factory that borrows the root, takes options and returns its TypeGPU resources, `'use gpu'` functions, recording methods and, if it draws the scene, a drawing. It destroys only what it allocated.
 3. Costs are stated and checked. Factories allocate, `initAsync` compiles, frames record. A steady frame creates no GPU objects except those a header's `@allocates` names. A module's header lists what it owns, binds and records, and the gate checks it on `recordingRoot()`.
 4. Modules connect through TypeGPU's functions, slots, accessors and `pipe`, and return TypeGPU types. An instance's members carry their fill: make them in `create` over that instance's resources, so one shader reads two instances and a pipeline that reads them needs no fill. A placeholder is filled by the pipeline: keep a definition's members and hooks that pipelines fill differently, such as cameras and shading slots, at module scope, filled by the instance's `inject()` or with `cfg.with`, each with an `unfilled` default naming what fills it. Put a resource that is replaced, such as a resizing map, in a `bindings.layout` part.
@@ -105,6 +105,7 @@ Follow these rules when you add GPU functionality or change a public API. [How t
   | `draw`                        | draws into a render pass you opened                                                      |
   | `record`                      | records passes or copies of its own                                                      |
   | `capture`                     | copies to the CPU after the submit                                                       |
+  | `pump`                        | finishes a `capture` on an encoder of yours, after you submit or abandon it              |
   | `bake`                        | precomputes a texture from a source, as the baker, environment light and font atlases do |
   | `update`                      | advances the module once a frame, from `dt` or the frame                                 |
   | `inject`                      | returns the fills a pipeline needs to read the module                                    |

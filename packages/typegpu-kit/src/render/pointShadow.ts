@@ -9,9 +9,9 @@ import * as bindings from '../bindings.ts';
 import * as passes from '../passes.ts';
 import { type Part as BindingPart } from '../bindings.ts';
 import { type Drawn } from '../passes.ts';
-import { type Frame } from '../frames.ts';
+import { type Frame, type Outcome } from '../frames.ts';
 import { type Inject } from '../inject.ts';
-import { afterEncoderSubmit } from '../encoderSubmit.ts';
+import { onSettle } from '../encoderSubmit.ts';
 import { untimedFrame, type TimestampWrites } from '../profiler.ts';
 import { type RowId, type Table } from '../table.ts';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
@@ -390,11 +390,11 @@ function createPointShadow(root: TgpuRoot, options: PointShadowOptions, table: L
   };
 
   /** Keeps the shadows recorded into the encoder that just submitted, drawn from `words`. */
-  const confirm = () => {
+  const confirm = (outcome: Outcome = 'submitted') => {
     for (let k = 0; k < count; k++) {
       if (!pending[k]) continue;
       pending[k] = 0;
-      if (raw[k]) continue;
+      if (raw[k] || outcome === 'discarded') continue;
       drawn[k] = casting[k];
       for (let i = k * STRIDE; i < (k + 1) * STRIDE; i++) drawnFrom[i] = words[i];
     }
@@ -570,7 +570,7 @@ function createPointShadow(root: TgpuRoot, options: PointShadowOptions, table: L
         if (!framed) raw[k] = 1;
         else if (kept) pending[k] = 1;
       }
-      if (kept) afterEncoderSubmit(frame, confirm);
+      if (kept) onSettle(frame, confirm);
 
       recording.clear = given.clear ?? true;
       recording.timestampWrites = given.timestampWrites;

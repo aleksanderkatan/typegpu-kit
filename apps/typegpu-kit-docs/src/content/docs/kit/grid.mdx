@@ -157,7 +157,7 @@ A sort also lists the blocks of 4 × 4 × 4 cells that hold items. `cells.dispat
 
 <Rules>
 
-- **Counting** `grid.counting`, the default, counts the items of each cell with atomics and reserves one range per line of cells along x holding items. Its cost follows the item count and the lines holding items. Lines, and the items of one cell, land in any order, so a step need not repeat exactly.
+- **Counting** `grid.counting`, the default, counts the items of each cell with atomics and reserves one range per line of cells along x holding items. Dispatch sizes follow the current span. When fewer items remain, the same threads empty the keys left by the last submitted sort. Lines, and the items of one cell, land in any order, so a step need not repeat exactly.
 - **Radix** `grid.radix` sorts every slot by key with a [sorter](/kit/sorter/), eight bits a pass. Its cost follows the capacity and the number of cells, and a sort repeats exactly. Use it when items fill most lines of the box, or when a step must repeat exactly.
 
 </Rules>

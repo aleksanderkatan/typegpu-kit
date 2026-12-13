@@ -153,6 +153,33 @@ it('takes events kernels send, and skips rows that aren’t live', async () => {
   expect([rows[1].age, rows[ROWS / 2 + 1].age]).toEqual([1, 0]);
 });
 
+it('keeps events through a discarded step and between steps, and stops at the span', async () => {
+  const root = await setup();
+  const Pair = machines.define('Pair', {
+    events: ['left', 'right'],
+    states: { open: { next: [{ to: 'shut', on: 'left' }] }, shut: {} },
+  });
+  const pairs = machines.create(root, Pair, { capacity: ROWS, step: STEP, span: () => 3 });
+  const rows = async () => (await pairs.rows.read()).slice(0, 4).map((row) => [row.state, row.age]);
+
+  pairs.send.left(0);
+  const lost = root.createCommandEncoder().beginComputePass();
+  pairs.step(lost);
+  lost.end();
+  pairs.send.right(0);
+  const encoder = root.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pairs.step(pass);
+  pairs.send.left(1);
+  pairs.step(pass); // what was sent after the pass's first step waits for another pass
+  pass.end();
+  encoder.submit();
+  expect((await rows()).map(String)).toEqual(['1,1', '0,2', '0,2', '0,0']);
+
+  steps(root, pairs, 1);
+  expect((await rows())[1]).toEqual([Pair.shut, 0]);
+});
+
 it('shares a roll among chances, from a roll function of the row and its tick', async () => {
   const root = await setup();
   const COUNT = 4096;

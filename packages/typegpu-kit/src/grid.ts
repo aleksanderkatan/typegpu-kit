@@ -139,8 +139,8 @@ const Tally = (keys: number, lines: number) =>
 /**
  * Creates a counting sort for a grid: it counts the items of each cell with atomics, scans each
  * line of cells holding items in one workgroup and reserves one range of sorted indices per line.
- * Its cost follows the item count and the lines holding items. Items of one cell land in any
- * order, and lines in any order.
+ * Its cost follows the span, the lines holding items and the keys left to empty. Items of one
+ * cell land in any order, and lines in any order.
  *
  * @param options.key returns each slot's key
  * @returns a binning the grid owns and destroys
@@ -242,14 +242,18 @@ export function counting(root: TgpuRoot, options: BinningOptions): Binning {
   // Places each item, and empties the keys the last sort placed beyond this one's
   const scatter = tgpu.computeFn({
     workgroupSize: [WORKGROUP],
-    in: { gid: d.builtin.globalInvocationId },
-  })(({ gid }) => {
+    in: { gid: d.builtin.globalInvocationId, groups: d.builtin.numWorkgroups },
+  })(({ gid, groups }) => {
     'use gpu';
     const i = gid.x;
     if (i >= capacity) return;
 
     const total = std.atomicLoad(tallying.$.total);
-    if (i >= total && i < tallying.$.previous) keysRW.$[i] = nowhere;
+    for (let k = total + i; k < tallying.$.previous; k += groups.x * WORKGROUP) {
+      keysRW.$[k] = nowhere;
+    }
+    // An empty span runs one group to clear the tail, without ranking any slots.
+    if (total === 0) return;
 
     const placed = rankedIn.$[i];
     if (placed.x >= nowhere) return;
@@ -262,9 +266,6 @@ export function counting(root: TgpuRoot, options: BinningOptions): Binning {
   const sizer = root.createComputePipeline({ compute: size });
   const reserver = root.createComputePipeline({ compute: reserve });
   const scatterer = root.createComputePipeline({ compute: scatter });
-  // Slots below the last sort's span still hold its items, so a shrinking span ranks them empty
-  // and empties the keys they held
-  let lastSpan = capacity;
 
   const destroy = () => {
     for (const buffer of [tally, starts, list, args, ranked, keys, slots]) buffer.destroy();
@@ -275,16 +276,17 @@ export function counting(root: TgpuRoot, options: BinningOptions): Binning {
     slots,
 
     sort(pass, span) {
-      const groups = Math.ceil(Math.max(span, lastSpan) / WORKGROUP);
-      lastSpan = span;
-      pass.setPipeline(counter);
-      pass.dispatchWorkgroups(groups);
+      const groups = Math.ceil(span / WORKGROUP);
+      if (groups > 0) {
+        pass.setPipeline(counter);
+        pass.dispatchWorkgroups(groups);
+      }
       pass.setPipeline(sizer);
       pass.dispatchWorkgroups(1);
       pass.setPipeline(reserver);
       pass.dispatchWorkgroupsIndirect(args);
       pass.setPipeline(scatterer);
-      pass.dispatchWorkgroups(groups);
+      pass.dispatchWorkgroups(Math.max(1, groups));
     },
 
     initAsync: () => pipelines.compile([counter, sizer, reserver, scatterer]),

@@ -212,7 +212,7 @@ const vertex = tgpu.vertexFn({
 - The definition has the same members, as placeholders for code written over any table of `Enemy`, such as an [instance kind](/kit/instances/)'s hooks. The pipeline fills them with one table's `inject()`, as in `root.pipe(enemies.inject())`.
 - Without it, the pipeline fails at first use or in `initAsync` with an error that names the accessor and the `inject()` it needs, such as ``The pipeline is missing a fill for `Enemy_host`. …``.
 - Prefer getters to `row(i)` in hot code. `row(i)` copies every field, and some compilers keep loads the shader doesn't use.
-- `host`, `device`, `row`, `alive`, `span` and `slotOf` are taken; a field can't use them.
+- `host`, `device`, `row`, `alive`, `span`, `slotOf` and `~parts` are taken; a field can't use them.
 
 ### Two tables in one kernel
 

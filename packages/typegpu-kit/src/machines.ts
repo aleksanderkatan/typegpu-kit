@@ -654,7 +654,7 @@ export interface Options<N extends string = string> {
    */
   readonly alive?: (i: number) => boolean;
   /**
-   * Returns the highest live slot plus one, read when `step` records, such as a table's from
+   * Returns the highest live slot plus one, read at a pass's first `step`, such as a table's from
    * `live()`. Skips the slots above it. Default `capacity`.
    * @cpu
    */
@@ -726,8 +726,10 @@ export interface Machines<N extends string, K extends string, E extends string> 
   flush(): void;
   /**
    * Uploads pending CPU starts and events, records one step for every live row, then lists the
-   * rows in each state of `lists`. Guards and hooks are row-local: another row's state reads from
-   * before or after that row's step, and an event to another row may reach this step or the next.
+   * rows in each state of `lists`. Later steps in the same pass upload nothing, so what you start
+   * or send after its first step waits for the next pass. Guards and hooks are row-local: another
+   * row's state reads from before or after that row's step, and an event to another row may reach
+   * this step or the next.
    */
   step(pass: TgpuComputePass): void;
   /** Compiles the step pipeline and the pipelines of its lists. Calling it is optional. */
@@ -817,7 +819,7 @@ export function create<N extends string, K extends string, E extends string>(
     .$usage('storage')
     .$name(`${name}_rows`);
   const mailBuffer = root
-    .createBuffer(d.arrayOf(d.u32, capacity))
+    .createBuffer(d.arrayOf(d.u32, capacity * 2))
     .$usage('storage')
     .$name(`${name}_mail`);
   const inboxBuffer =
@@ -841,7 +843,19 @@ export function create<N extends string, K extends string, E extends string>(
     lists.length > 0
       ? liveLists.create(root, { capacity, groups: lists.length, label: `${name}_lists` })
       : undefined;
-  const dtUniform = root.createUniform(d.f32, dt);
+  const stepUniform = root.createUniform(d.struct({ dt: d.f32, count: d.u32 }), {
+    dt,
+    count: capacity,
+  });
+  const stepDt = () => {
+    'use gpu';
+    return stepUniform.$.dt;
+  };
+  const whole = span === undefined;
+  const rowCount = () => {
+    'use gpu';
+    return whole ? d.u32(capacity) : stepUniform.$.count;
+  };
   const destroy = () => {
     for (const buffer of [rowsBuffer, mailBuffer, ticksBuffer]) buffer.destroy();
     inboxBuffer?.destroy();
@@ -865,7 +879,7 @@ export function create<N extends string, K extends string, E extends string>(
   const filling =
     (rows: typeof reading | typeof writing): Inject =>
     (cfg) => {
-      let filled = cfg.with(parts.rows, rows).with(parts.dt, dtUniform);
+      let filled = cfg.with(parts.rows, rows).with(parts.dt, stepDt);
       if (sending) filled = filled.with(parts.inbox, sending);
       if (starting) filled = filled.with(parts.starts, starting);
       return filled;
@@ -935,8 +949,11 @@ export function create<N extends string, K extends string, E extends string>(
     if (alive !== undefined && !alive(i)) return d.u32(NONE);
 
     const row = RowOf(writing.$[i]);
-    let ev = mailing.$[i];
-    if (ev !== 0) mailing.$[i] = 0;
+    let ev = mailing.$[i] | mailing.$[i + capacity];
+    if (ev !== 0) {
+      mailing.$[i] = 0;
+      mailing.$[i + capacity] = 0;
+    }
     // Load before exchanging so rows with no events do not write
     if (sending !== undefined && std.atomicLoad(sending.$[i]) !== 0) {
       ev = ev | std.atomicExchange(sending.$[i], 0);
@@ -975,7 +992,7 @@ export function create<N extends string, K extends string, E extends string>(
     })(({ gid }) => {
       'use gpu';
       const i = gid.x;
-      if (i >= capacity) return;
+      if (i >= rowCount()) return;
       advance(i);
     })
     .$name(`${name}_step`);
@@ -991,7 +1008,7 @@ export function create<N extends string, K extends string, E extends string>(
           'use gpu';
           const i = gid.x;
           let which = d.u32(NONE);
-          if (i < capacity) {
+          if (i < rowCount()) {
             const state = advance(i);
             for (const g of tgpu.unroll(groups)) {
               if (state === g.state) which = d.u32(g.group);
@@ -1013,6 +1030,12 @@ export function create<N extends string, K extends string, E extends string>(
   const flownMarked = new Uint8Array(capacity);
   let dirtyCount = 0;
   let flownCount = 0;
+  // Uploads run before the whole submission, and a step may never be submitted. So what is sent
+  // after a recorded step goes to the other half of the mail, and a step takes both
+  let half = 0;
+  let stepped = false;
+  let steppedIn: TgpuComputePass | undefined;
+  let count = capacity;
   // CPU starts clear pending kernel events and starts as they upload the row and its roll tick
   const started = new Uint32Array(capacity * 2);
   const posted = new Uint32Array(capacity);
@@ -1042,18 +1065,28 @@ export function create<N extends string, K extends string, E extends string>(
     }),
   ) as Machines<N, K, E>['send'];
 
-  const words = (target: GPUBuffer, cpu: Uint32Array, from: number, rows: number) =>
-    queue.writeBuffer(target, from * 4, cpu.buffer, from * 4, rows * 4);
+  const words = (target: GPUBuffer, cpu: Uint32Array, from: number, rows: number, at = 0) =>
+    queue.writeBuffer(target, (at + from) * 4, cpu.buffer, from * 4, rows * 4);
   const startRuns = runs((from, rows) => {
     queue.writeBuffer(rowsGpu, from * 8, started.buffer, from * 8, rows * 8);
-    words(mailGpu, posted, from, rows);
+    words(mailGpu, posted, from, rows, half);
     if (inboxGpu && empty) words(inboxGpu, empty, from, rows);
     if (startsGpu && empty) words(startsGpu, empty, from, rows);
     words(ticksGpu, seeds, from, rows);
   });
-  const mailRuns = runs((from, rows) => words(mailGpu, posted, from, rows));
+  const mailRuns = runs((from, rows) => words(mailGpu, posted, from, rows, half));
 
   const flush = () => {
+    if (dirtyCount === 0) return;
+    if (stepped) {
+      stepped = false;
+      half = capacity - half;
+      for (let k = 0; k < flownCount; k++) {
+        flownMarked[flown[k]] = 0;
+        flying[flown[k]] = 0;
+      }
+      flownCount = 0;
+    }
     for (let k = 0; k < dirtyCount; k++) {
       const slot = dirty[k];
       marked[slot] = 0;
@@ -1109,16 +1142,19 @@ export function create<N extends string, K extends string, E extends string>(
       send,
       flush,
       step(pass) {
-        if (dirtyCount > 0) flush();
-        pass.setPipeline(built());
-        pass.dispatchWorkgroups(Math.ceil((span ? span() : capacity) / WORKGROUP));
-        listed?.finish(pass);
-        for (let k = 0; k < flownCount; k++) {
-          const slot = flown[k];
-          flownMarked[slot] = 0;
-          flying[slot] = 0;
+        if (pass !== steppedIn) {
+          steppedIn = pass;
+          flush();
+          const rows = span ? Math.min(span(), capacity) : capacity;
+          if (rows !== count) {
+            count = rows;
+            stepUniform.patch({ count });
+          }
         }
-        flownCount = 0;
+        pass.setPipeline(built());
+        pass.dispatchWorkgroups(Math.ceil(count / WORKGROUP));
+        listed?.finish(pass);
+        stepped = true;
       },
       initAsync: () => pipelines.compile(listed ? [built(), listed] : [built()]),
       rows: rowsBuffer,

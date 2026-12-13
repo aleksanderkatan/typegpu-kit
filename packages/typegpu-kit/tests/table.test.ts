@@ -43,6 +43,8 @@ function setup(options: Partial<table.Options<typeof Enemy>> = {}) {
   return { root, enemies, gpu, flush };
 }
 
+const define = (host: table.Props) => () => table.define('Enemy', { host });
+
 describe('definition', () => {
   it('exposes each part as a typed array schema and rejects an empty part', () => {
     const host = table.rows(Enemy, 'host', 8);
@@ -60,35 +62,20 @@ describe('definition', () => {
     expect(() => table.rows(Enemy, 'device', 0)).toThrow(RangeError);
   });
 
-  it('rejects a WGSL keyword as a field name where the table is defined', () => {
-    expect(() => table.define('Enemy', { host: { from: d.vec3f } })).toThrow(
-      "Invalid property key 'from'",
-    );
-  });
+  it('refuses a WGSL keyword, f16, which the CPU copy cannot write, and names already taken', () => {
+    expect(define({ from: d.vec3f })).toThrow("Invalid property key 'from'");
+    expect(define({ heat: d.f16 })).toThrow("'heat' has type f16");
+    expect(define({ tint: d.vec4h })).toThrow("'tint' has type vec4h");
+    for (const key of ['host', 'device', 'row', 'alive', 'span', 'slotOf', '~parts']) {
+      expect(define({ [key]: d.u32 })).toThrow(`'${key}' is reserved`);
+    }
 
-  it('refuses f16 fields, which the CPU copy cannot write', () => {
-    expect(() => table.define('Enemy', { device: { heat: d.f16 } })).toThrow("'heat' has type f16");
-    expect(() => table.define('Enemy', { host: { tint: d.vec4h } })).toThrow(
-      "'tint' has type vec4h",
-    );
-  });
-
-  it('refuses a field in both parts, in the types too', () => {
+    // @ts-expect-error: `alive` would hide the definition's own
+    expect(() => table.define('Enemy', { device: { alive: d.u32 } })).toThrow('is reserved');
     expect(() =>
       // @ts-expect-error: a field has one writer
       table.define('Enemy', { host: { pos: d.vec3f }, device: { pos: d.vec3f } }),
     ).toThrow("'pos' is both a host and a device field");
-  });
-
-  it('refuses a field named after one of its functions, in the types too', () => {
-    // @ts-expect-error: `alive` would hide the definition's own
-    expect(() => table.define('Enemy', { host: { alive: d.u32 } })).toThrow("'alive' is reserved");
-
-    // As JavaScript calls it, where nothing checks the names before it runs.
-    const define = table.define as (name: string, parts: { device: table.Props }) => unknown;
-    for (const key of ['host', 'device', 'row', 'alive', 'span', 'slotOf']) {
-      expect(() => define('Enemy', { device: { [key]: d.u32 } })).toThrow(`'${key}' is reserved`);
-    }
   });
 
   it('treats an empty part as none', () => {

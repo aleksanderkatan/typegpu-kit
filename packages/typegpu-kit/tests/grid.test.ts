@@ -58,7 +58,7 @@ const around = (...binning: string[]) => [
 ];
 
 describe('grid', () => {
-  it("sorts in the caller's pass and submits nothing of its own", () => {
+  it("sorts in the caller's pass, submits nothing of its own and creates nothing once warm", () => {
     // Counting, sizing, reserving per line and scattering
     const counted = setup();
     const dispatcher = { dispatchWorkgroupsIndirect: () => {} };
@@ -69,21 +69,15 @@ describe('grid', () => {
       around('dispatch', 'dispatch', 'dispatch-indirect', 'dispatch'),
     );
 
+    step(counted.root, counted.cells);
+    const warm = counted.recording.log.counts();
+    step(counted.root, counted.cells);
+    expect(counted.recording.log.counts()).toEqual(warm);
+
     // Keys, then one 8-bit pass for 128 keys: count, scan, scatter
     const sorted = setup({ binning: grid.radix });
     step(sorted.root, sorted.cells);
     expect(sorted.recording.log.events).toEqual(around(...Array<string>(4).fill('dispatch')));
-  });
-
-  it('creates nothing in a steady step', () => {
-    const { recording, root, cells } = setup();
-    step(root, cells);
-    step(root, cells);
-    const before = recording.log.counts();
-
-    step(root, cells);
-    step(root, cells);
-    expect(recording.log.counts()).toEqual(before);
   });
 
   it('lets a kernel walk it with nothing piped', () => {
@@ -155,7 +149,7 @@ describe('grid', () => {
     expect(storage()).toBe(4);
   });
 
-  it('counts, scatters and bounds only up to the span, once a shrink is emptied', () => {
+  it('counts, scatters and bounds only up to the span, with one group to empty the last keys', () => {
     let span = 64;
     const { cells } = setup({ span: () => span });
     const sizes: number[] = [];
@@ -170,30 +164,25 @@ describe('grid', () => {
       return [...sizes];
     };
 
-    // Count, size, scatter, then bound one key past the span. The first sort empties every slot
+    // Count, size, scatter, then bound one key past the span. Scatter loops to empty the rest
     expect([sorted(), sorted()]).toEqual([
-      [4, 1, 4, 2],
+      [1, 1, 1, 2],
       [1, 1, 1, 2],
     ]);
     span = 200;
     expect(sorted()).toEqual([4, 1, 4, 4]);
     span = 0;
     expect([sorted(), sorted()]).toEqual([
-      [4, 1, 4, 1],
-      [0, 1, 0, 1],
+      [1, 1, 1],
+      [1, 1, 1],
     ]);
   });
 
-  it('refuses a capacity past the workgroups the device allows, but sorts a box of more cells', () => {
+  it('refuses a sight of 0 and a capacity past the device, but sorts a box of more cells', () => {
+    expect(() => setup({ sight: 0 })).toThrow('grid.create: `sight` must be above 0, got 0.');
     expect(() => setup({ capacity: 257 }, 4)).toThrow('The largest capacity it allows is 256.');
     // 16 lines and 16 blocks, while only those holding items are dispatched
     const { root, cells } = setup({ size: d.vec3f(16, 2, 16) }, 4);
     step(root, cells);
-  });
-
-  it('refuses a sight of 0, naming grid.create', () => {
-    expect(() => setup({ sight: 0 })).toThrow(
-      new RangeError('grid.create: `sight` must be above 0, got 0.'),
-    );
   });
 });

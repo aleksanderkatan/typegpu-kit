@@ -97,14 +97,6 @@ const blendOf = (descriptor: GPURenderPipelineDescriptor) =>
   [...descriptor.fragment!.targets][0]!.blend!.color;
 
 describe('particles', () => {
-  it('names its drawing from the label option, or particles by default', () => {
-    const { root, view, sparks } = setup();
-    const embers = particles.create(root, view, { capacity: 4, step, label: 'embers' });
-
-    expect(sparks.drawing.label).toBe('particles');
-    expect(embers.drawing.label).toBe('embers');
-  });
-
   it('compiles a spawn, a step and live lists, and the draw each description adds', async () => {
     const { recording, sparks } = setup();
     await sparks.initAsync();
@@ -125,13 +117,15 @@ describe('particles', () => {
     expect(log.shaders.filter((code) => code.includes('@vertex'))).toHaveLength(1);
   });
 
-  it('starts its gravity and drag at the defaults, under the settings option', () => {
+  it('starts its label, gravity and drag at the defaults, under its options', () => {
     const { recording, root, view, sparks } = setup();
     const bubbles = particles.create(root, view, {
       capacity: 4,
       step,
+      label: 'bubbles',
       settings: { gravity: [0, 1.2, 0] },
     });
+    expect([sparks.drawing.label, bubbles.drawing.label]).toEqual(['particles', 'bubbles']);
 
     const floats = (buffer: GPUBuffer) => [
       ...new Float32Array(recording.bytes(buffer).slice().buffer),
@@ -231,13 +225,20 @@ describe('particles', () => {
   });
 
   it('refuses a second spawn of bursts in one pass, whose upload would replace the first', () => {
-    const { root, sparks } = setup();
-    const pass = root.createCommandEncoder().beginComputePass();
+    const { root, recording, sparks } = setup();
+    const encoder = root.createCommandEncoder();
+    const pass = encoder.beginComputePass();
     sparks.burst({ count: 10, position: [0, 0, 0] });
     sparks.spawn(pass);
     sparks.spawn(pass);
     sparks.burst({ count: 10, position: [1, 0, 0] });
     expect(() => sparks.spawn(pass)).toThrow('a second `spawn` in one submission');
+    pass.end();
+    encoder.submit();
+
+    // The refused burst waits for the next pass
+    sparks.spawn(root.createCommandEncoder().beginComputePass());
+    expect(recording.log.events.filter((event) => event === 'dispatch')).toHaveLength(2);
   });
 
   it('trims bursts to its capacity, and refuses them past its capacity or its queue', () => {
@@ -594,7 +595,7 @@ describe('particles', () => {
     expect(recording.log.writes.length).toBe(writes);
   });
 
-  it('names an output it can’t feed, until it leaves it out', () => {
+  it('refuses, in its types, an output it can’t feed and a camera that is none', () => {
     const { root, view } = setup();
     const into = described(root);
 
@@ -602,6 +603,8 @@ describe('particles', () => {
     // @ts-expect-error -- particles have no id.
     into.add(embers.drawing);
     into.without('id').add(embers.drawing);
+    // @ts-expect-error -- a particle system fills no camera.
+    particles.create(root, embers, { capacity: 4, step });
   });
 
   it('runs died on each particle whose life ends in a step, only when given', async () => {
@@ -720,13 +723,6 @@ describe('particles', () => {
       .create(root, screen, { hdr: passes.color, distance: depth })
       .pipe(view.inject());
     into.add(sparks.drawing);
-  });
-
-  it('takes a camera, not any module with an inject', () => {
-    const { root, sparks } = setup();
-
-    // @ts-expect-error -- a particle system fills no camera.
-    particles.create(root, sparks, { capacity: 4, step });
   });
 
   it('shades through a lighting piped into shade, within the binding budget', async () => {

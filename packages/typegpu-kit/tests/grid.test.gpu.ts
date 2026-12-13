@@ -519,6 +519,12 @@ describe.each(BINNINGS)('neighbour grid, %s', (_name, binning) => {
     await step(first, 7, count);
     await step(second, 3, 500);
     await step(first, 7, count);
+    // A sort never submitted leaves the keys of the one before it to the next
+    const lost = root.createCommandEncoder().beginComputePass();
+    span = 0;
+    cells.sort(lost);
+    lost.end();
+    await step(first, 7, 0);
     await step(second, 3, 100);
     root.destroy();
   });

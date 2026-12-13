@@ -193,6 +193,7 @@ Rows sit in the first state without running its `enter`. `start(slot, state?)` p
 
 - A start skips the old state's `exit` and drops the row's waiting events, from the CPU or from kernels.
 - The next `step` uploads starts and events with `queue.writeBuffer`. Consecutive started slots use one write. Call `flush()` before the frame's steps when a frame may draw without stepping.
+- Later steps in the same pass upload nothing. What you start or send after the pass's first step waits for the next pass. If you discard a step, the next one still takes its starts and events.
 - With `kernelStarts: true`, compute shaders can start rows with `gaits.gpu.start(i, Gait.bolting)`. The row applies the start at its next step. A kernel start takes precedence over a CPU start in the same step.
 
 ## On the CPU

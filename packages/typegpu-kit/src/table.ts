@@ -83,7 +83,7 @@ export interface Getter<T> extends TgpuGenericFn<(i: number) => d.InferGPU<T>> {
 /** Provides one getter per field so shaders load only the fields they use. */
 export type Getters<P extends Props> = { readonly [K in keyof P]: Getter<P[K]> };
 
-type Reserved = 'host' | 'device' | 'row' | 'alive' | 'span' | 'slotOf';
+type Reserved = 'host' | 'device' | 'row' | 'alive' | 'span' | 'slotOf' | '~parts';
 type Unreserved = { readonly [K in Reserved]?: 'is reserved by table.define' };
 type NotIn<H> = { readonly [K in keyof H]?: 'is a host field already' };
 
@@ -186,6 +186,7 @@ const RESERVED = new Set<string>([
   'alive',
   'span',
   'slotOf',
+  '~parts',
 ] satisfies Reserved[]);
 
 /**

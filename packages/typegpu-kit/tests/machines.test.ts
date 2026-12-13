@@ -407,13 +407,6 @@ describe('machines.create', () => {
     },
   });
 
-  it('refuses a capacity past the workgroups the device dispatches', () => {
-    const { root } = recordingRoot({ limits: { maxComputeWorkgroupsPerDimension: 4 } });
-    expect(() => machines.create(root, Herd, { capacity: 257, step: STEP })).toThrow(
-      'The largest capacity it allows is 256.',
-    );
-  });
-
   it('uploads starts and sends at the flush or else the step, adding to what no step took', () => {
     const recording = recordingRoot();
     const { root } = recording;
@@ -444,7 +437,8 @@ describe('machines.create', () => {
     herd.send.calm(5);
     step();
     expect(rows()[4 * 2]).toBe(Herd.flee);
-    expect(mail()[5]).toBe(2);
+    // Beside the events before, whose step may not have run
+    expect([mail()[5], mail()[8 + 5]]).toEqual([3, 2]);
   });
 
   it('writes starts, and events alone, in consecutive slots at once', () => {
@@ -631,40 +625,29 @@ describe('machines.create', () => {
     );
   });
 
-  it('starts the ticks of rows started from the CPU where `random` draws', () => {
-    const recording = recordingRoot();
-    const Coin = machines.define('Coin', {
-      states: { heads: { next: [{ to: 'tails', chance: 0.5 }] }, tails: {} },
-    });
-    const coins = machines.create(recording.root, Coin, {
-      capacity: 4,
-      step: STEP,
-      roll: counted,
-      random: () => 0.25,
-    });
-
-    coins.start(2);
-    coins.flush();
-    expect(wordsOf(recording, 'Coin_ticks')[2]).toBe(2 ** 22);
-  });
-
-  it('rolls from randf by default, and checks its options and slots', () => {
+  it('rolls from randf by default, starts ticks where `random` draws, and checks its options', () => {
     const recording = recordingRoot();
     const { root } = recording;
     const Coin = machines.define('Coin', {
       states: { heads: { next: [{ to: 'tails', chance: 0.5 }] }, tails: {} },
     });
 
-    const coins = machines.create(root, Coin, { capacity: 4, step: STEP });
+    const coins = machines.create(root, Coin, { capacity: 4, step: STEP, random: () => 0.25 });
+    coins.start(2);
     const encoder = root.createCommandEncoder();
     const pass = encoder.beginComputePass();
     coins.step(pass);
     pass.end();
     expect(recording.log.shaders.at(-1)).toContain('randSeed2');
+    expect(wordsOf(recording, 'Coin_ticks')[2]).toBe(2 ** 22);
 
     expect(() => machines.create(root, Herd, { capacity: 0, step: STEP })).toThrow('capacity');
     expect(() => machines.create(root, Herd, { capacity: 4, step: 0 })).toThrow(
       'step must be a positive',
+    );
+    const limited = recordingRoot({ limits: { maxComputeWorkgroupsPerDimension: 4 } });
+    expect(() => machines.create(limited.root, Herd, { capacity: 257, step: STEP })).toThrow(
+      'The largest capacity it allows is 256.',
     );
 
     const herd = machines.create(root, Herd, { capacity: 4, step: STEP });

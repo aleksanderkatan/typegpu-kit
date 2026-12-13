@@ -12,6 +12,7 @@ function command(name: string, pass: number, start: number, end: number, split =
     pass,
     split,
     pipelines: [name],
+    sequence: `${name.replace(' + ', ' ')} `,
     wgsl: [],
     calls: 1,
     uses: [],

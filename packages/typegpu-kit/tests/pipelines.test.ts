@@ -291,6 +291,15 @@ describe('compile', () => {
       A binding counts in every stage its layout makes it visible to. To make room, fill a hook on the renderers that read it instead of the whole lighting, pack uniforms into one struct, or keep values in a buffer the pipeline already binds.
       The device reported: [Invalid PipelineLayout] is invalid due to a previous error.]
     `);
+
+    // A module's own call inherits the limits, also under its own maxInFlight
+    const module = { initAsync: () => pipelines.compile([figure], { maxInFlight: 1 }) };
+    const under = (maxStorageBuffersPerShaderStage: number) =>
+      pipelines.compile([module], { limits: { maxStorageBuffersPerShaderStage } });
+    await expect(under(9)).rejects.toThrow(/^\[Invalid PipelineLayout\]/);
+    await expect(under(4)).rejects.toThrow(
+      "'figure' binds more than the given limits per stage:\n- vertex: 9 storage buffers, over 4",
+    );
   });
 });
 
@@ -313,8 +322,8 @@ describe('bindingsOf', () => {
     expect(bindings.map((b) => b.name)).toEqual(Array.from({ length: 9 }, (_, i) => `pool${i}`));
     expect(over).toEqual([{ stage: 'compute', kind: 'storage', count: 9, limit: 8 }]);
     expect(
-      pipelines.bindingsOf(reading, { limits: { maxStorageBuffersPerShaderStage: 9 } }).over,
-    ).toEqual([]);
+      pipelines.bindingsOf(reading, { limits: { maxStorageBuffersPerShaderStage: 9 } }),
+    ).toMatchObject({ over: [], overPortable: over });
   });
 
   it("counts a layout's entries in the stages TypeGPU shows them to by default", () => {

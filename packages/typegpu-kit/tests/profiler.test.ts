@@ -14,7 +14,7 @@ it('is inert without timestamp queries', () => {
 
   loop.run(0);
 
-  expect(timer.available).toBe(false);
+  expect([timer, scene, timer.frame].map((each) => each.available)).toEqual([false, false, false]);
   expect(scene.writes()).toBeUndefined();
   expect(scene.ms).toBeUndefined();
   expect(timer.frame.ms).toBeUndefined();
@@ -30,7 +30,7 @@ it('makes timers up to its capacity, told apart by identity, not name', () => {
     const second = timer.timer('pass');
 
     expect(first).not.toBe(second);
-    expect(first.name).toBe('pass');
+    expect([first.name, first.available]).toEqual(['pass', features.length > 0]);
     expect(timer.timers).toEqual([first, second]);
     expect(() => timer.timer('third')).toThrow(
       'This profiler has reached its limit of 2 timers. Increase `capacity` in its options.',

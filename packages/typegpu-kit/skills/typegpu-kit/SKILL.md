@@ -99,8 +99,11 @@ Look up each feature here before writing it. Each line names its modules and a f
   - Keys sorted with a payload, such as splats back to front: `sorter`.
   - An effect you can scrub: compute it from seed and age, as in [scrubbed effects](../../docs/recipes/scrubbed-effects.md).
 - Running well
+  - WGSL by pipeline label: `log.shadersOf?.(label)` on `recordingRoot()`; [the log](../../docs/kit/testing.md#the-log).
   - A loading screen: `pipelines.compile`.
+  - Device and portable binding limits: `pipelines.bindingsOf(pipeline, { limits: root.device.limits })`, `over` and `overPortable`; [bindings per stage](../../docs/kit/pipelines.md#bindings-per-stage).
   - A frame budget: `dynamicResolution`; [jelly-world](../../docs/examples/jelly-world/).
+  - Scaling without timestamps or with your own policy: `dynamicResolution` with `fallback` or `choose`; [without GPU timings](../../docs/kit/profiler.md#without-gpu-timings).
   - A value cached per key: `memo`.
   - Part of a large array uploaded: `buffer.write(typed.buffer, { endOffset })`.
   - Optional collection of many resources: [`owner`](../../docs/concepts/modules.md#collecting-with-an-owner).
@@ -155,7 +158,7 @@ A module others reuse goes further: it borrows the root, takes required inputs b
 - Describe scene outputs once with `passes.create`, shadow passes with depth alone; `scene.add(drawing)` builds a drawing for every output. Bind a custom group on the pass as the passes page shows: `cfg.with(group)` and `root.with(group)` bind none.
 - Keep vertex-moving state in `history`, or give its table or instances `history: true`; outputs reading last frame's vertices use `history.previously`.
 - Read vertex-stage storage read-only: `buffer.as('readonly')`, table members like `boids.gpu.position(i)`, or `byStage(buffer)`.
-- Stay within 8 storage and 12 uniform buffers per stage. modules.md lists each module's; over budget, `pipelines.compile` throws.
+- For portability, use at most 8 storage and 12 uniform buffers per stage. The device may allow more.
 - A `grid` search that starts in a corner and stops early biases dense groups toward it.
 - Each lit point visits every point-light slot unless `points.candidates`, from a grid whose `sight` covers every light's range, narrows them.
 - Write vector arithmetic as `a * b`, not `std.mul` and the like. Operators work only in `'use gpu'` functions; on the CPU, convert colours with `srgbToLinear` from `@typegpu/color`.

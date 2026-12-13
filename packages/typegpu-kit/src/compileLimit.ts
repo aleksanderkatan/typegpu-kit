@@ -1,8 +1,12 @@
+import type { BindingsOptions } from './pipelines.ts';
+
 /** Counts the pipelines compiling under one `maxInFlight`, also in the `compile` calls it starts. */
 export interface Limit {
   readonly max: number;
   /** The limit this one lowers, whose slots its pipelines hold too */
   readonly outer: Limit | undefined;
+  /** What the error of a pipeline that fails compares its bindings with */
+  readonly limits: BindingsOptions['limits'];
   running: number;
   readonly waiting: (() => void)[];
 }

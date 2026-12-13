@@ -99,6 +99,8 @@ export interface Options {
 
 /** Reports a GPU duration tracked by the profiler. */
 export interface Timing {
+  /** Reports whether the device can supply timestamps, even before the first sample arrives. */
+  readonly available?: boolean;
   /** Gives the display label set at creation. Timers can share a label. */
   readonly name: string;
   /**
@@ -241,6 +243,7 @@ export function create(root: TgpuRoot, options: Options = {}): Profiler {
 
   const whole: Timing = {
     name: 'frame',
+    available,
     get ms() {
       return median(capacity);
     },
@@ -358,6 +361,7 @@ export function create(root: TgpuRoot, options: Options = {}): Profiler {
       };
       const made: Timer = {
         name,
+        available,
         get ms() {
           return median(i);
         },

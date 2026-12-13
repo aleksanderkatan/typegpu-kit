@@ -20,6 +20,8 @@ export interface GpuCommand {
   group: string | undefined;
   /** Lists the debug groups open around it, outermost first, on its encoder and its pass. */
   groups: readonly string[];
+  /** Lists those of a split dispatch's `groups` open on its encoder, around the whole pass. */
+  encoderGroups?: readonly string[];
   /**
    * Identifies the pass it records, shared by the dispatches of one split compute pass.
    * Undefined for copies and uploads.
@@ -28,6 +30,8 @@ export interface GpuCommand {
   /** Indicates a dispatch timed in its own pass, split from a compute pass. */
   split: boolean;
   pipelines: string[];
+  /** Numbers the pipeline of each dispatch in turn, as in `'1 2 2 '`, since names can repeat. */
+  sequence?: string;
   /** Gives the WGSL of the shader modules its pipelines use, each once. */
   wgsl: string[];
   calls: number;
@@ -185,6 +189,11 @@ const openSlots = new WeakMap<GPUDevice, TimestampSlot>();
 
 /** Numbers passes so the dispatches split from one pass share its number. */
 let passCount = 0;
+
+/** Each compute pipeline's number, and that of the pipeline each compute pass has set. */
+const numbers = new WeakMap<GPUComputePipeline, string>();
+const dispatching = new WeakMap<PassEncoder, string>();
+let pipelineCount = 0;
 
 function command(
   kind: GpuCommand['kind'],
@@ -398,6 +407,7 @@ function beginSplitPass(
   return splitComputePass(descriptor.label ?? '', (label, groups) => {
     const entry = command('compute', 'compute pass', undefined, label);
     entry.groups = [...outer, ...groups];
+    entry.encoderGroups = outer;
     entry.pass = pass;
     entry.split = true;
     return trackPass(state, entry, next(withTimestamps(state, entry, {})));
@@ -406,7 +416,10 @@ function beginSplitPass(
 
 function countCall(pass: PassEncoder) {
   const entry = passes.get(pass);
-  if (entry) entry.calls++;
+  if (!entry) return;
+  entry.calls++;
+  const number = dispatching.get(pass);
+  if (number) entry.sequence = (entry.sequence ?? '') + number;
 }
 
 function addPipeline(
@@ -897,6 +910,9 @@ export function instrument(options: InstrumentOptions = {}): Instrumentation {
   });
 
   whileActive(GPUComputePassEncoder.prototype, 'setPipeline', (self, [pipeline], next) => {
+    const number = numbers.get(pipeline) ?? `${++pipelineCount} `;
+    numbers.set(pipeline, number);
+    dispatching.set(self, number);
     addPipeline(self, pipeline, hooks?.capturing());
     return next(pipeline);
   });

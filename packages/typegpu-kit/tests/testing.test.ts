@@ -104,6 +104,16 @@ describe('recordingRoot', () => {
       `The color attachment [Texture ""] usage (TEXTURE_BINDING) doesn't include RENDER_ATTACHMENT.`,
     ],
     [
+      'a copy into a texture without COPY_DST',
+      ({ device, buffer, COPY_SRC }) => {
+        const usage = GPUTextureUsage.TEXTURE_BINDING;
+        const texture = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage });
+        const source = { buffer: buffer(COPY_SRC) };
+        device.createCommandEncoder().copyBufferToTexture(source, { texture }, [1, 1]);
+      },
+      `[Texture ""] usage (TEXTURE_BINDING) doesn't include COPY_DST.`,
+    ],
+    [
       'a bind group with a buffer that lacks the usage its entry needs',
       ({ device, buffer, STORAGE }) => {
         const layout = device.createBindGroupLayout({
@@ -134,18 +144,25 @@ describe('recordingRoot', () => {
     },
   );
 
-  it('copies a whole buffer when a copy names neither offsets nor a size', () => {
-    const { root, bytes } = recordingRoot();
+  it('copies a whole buffer without offsets or a size, and records a copy into a texture', () => {
+    const { root, log, bytes } = recordingRoot();
     const { device } = root;
     const source = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_SRC });
     const destination = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST });
     bytes(source).set([1, 2, 3, 4, 5, 6, 7, 8]);
 
+    const usage = GPUTextureUsage.COPY_DST;
+    const texture = device.createTexture({ size: [2, 1], format: 'rgba8unorm', usage });
+
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(source, destination);
+    encoder.copyBufferToTexture({ buffer: source }, { texture }, [2, 1]);
     device.queue.submit([encoder.finish()]);
 
     expect([...bytes(destination)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(log.events).toEqual(['copy-buffer', 'copy-buffer-to-texture', 'submit']);
+    texture.destroy();
+    expect(() => device.queue.submit([encoder.finish()])).toThrow('destroyed [Texture ""]');
   });
 
   it('reads dictionary extents and tracks direct texture attachments', () => {
@@ -227,16 +244,16 @@ describe('recordingRoot', () => {
 
   it('counts the pipelines something waited for, and none compiled ahead', async () => {
     const { root, log } = recordingRoot();
-    const filled = () =>
+    const filled = (shade: number) =>
       root.createRenderPipeline({
         vertex: common.fullScreenTriangle,
         fragment: tgpu.fragmentFn({ out: d.vec4f })(() => {
           'use gpu';
-          return d.vec4f(1);
+          return d.vec4f(shade);
         }),
         targets: { format: 'rgba8unorm' },
       });
-    const [ahead, late] = [filled(), filled()];
+    const [ahead, late] = [filled(0.25).$name('ahead'), filled(0.5).$name('late')];
 
     await pipelines.compile([ahead]);
     root.unwrap(ahead);
@@ -244,6 +261,8 @@ describe('recordingRoot', () => {
 
     root.unwrap(late);
     expect([log.pipelines, log.blocking]).toEqual([2, 1]);
+    const shaders = ['ahead', 'late', 'other'].map((label) => log.shadersOf?.(label));
+    expect(shaders).toEqual([[log.shaders[0]], [log.shaders[1]], []]);
   });
 
   it('lists what is alive until it is destroyed, so a test can show that a destroy frees everything', () => {

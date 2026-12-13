@@ -223,6 +223,13 @@ describe('instrument', () => {
     expect(compute?.wgsl).toHaveLength(2);
     expect(compute?.wgsl.every((code) => code.includes('@compute'))).toBe(true);
 
+    // Split, its dispatches number the same two pipelines
+    recorder.setDetail('dispatch');
+    const split = (await capture()).commands.filter(({ kind }) => kind === 'compute');
+    const numbers = split.map(({ sequence }) => sequence);
+    expect(numbers.join('')).toBe(compute?.sequence);
+    expect(new Set(numbers).size).toBe(2);
+
     done();
   });
 

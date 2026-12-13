@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { dynamicResolution, type Frame, type Timing } from '../src/index.ts';
 
 /** A timing the test feeds, as a profiler's would fill as samples come back. */
@@ -72,42 +72,23 @@ it('takes a second step down when time that does not scale makes the first too s
   expect(3 + 9 * scales.at(-1)! ** 2).toBeLessThan(6);
 });
 
-/** A frame with 1 ms that doesn't scale. */
-const partlyScaled = (s: number) => 1 + 8 * s * s;
+it('climbs from a low scale set after create, a second at each, never past the budget', () => {
+  for (const [start, cost, climbed] of [
+    // 1 ms that doesn't scale
+    [0.5, (s: number) => 1 + 8 * s * s, [0.65, 0.7, 0.75]],
+    // 4.5 ms that doesn't, as on a GPU that lowers its clock: pixels alone show no room at 0.3
+    [0.3, (s: number) => 4.5 + s * s, [0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8]],
+  ] as const) {
+    const { timing, add } = fake();
+    const detail = dynamicResolution.create(timing, { budget: 6, range: [0.3, 1] });
+    detail.scale = start;
+    const scales = run(detail, add, 1000, cost);
 
-it('steps up slowly from a low scale set after create, never past the budget', () => {
-  const { timing, add } = fake();
-  const detail = dynamicResolution.create(timing, { budget: 6, range: [0.3, 1] });
-  detail.scale = 0.5;
-  const cost = partlyScaled;
-  const scales = run(detail, add, 2000, cost);
-
-  // Each step up waits a second at the scale
-  const steps = moves(scales);
-  expect(steps.map((i) => scales[i])).toEqual([0.65, 0.7, 0.75]);
-  expect(steps[1] - steps[0]).toBeGreaterThanOrEqual(60);
-  expect(scales.at(-1)).toBe(0.75);
-  expect(cost(scales.at(-1)!)).toBeLessThan(6);
-});
-
-/**
- * 4.5 ms that doesn't scale, as a full-size final pass on a phone, or a GPU that lowers its clock
- * under light work: 4.59 ms at 0.3 guesses no room from pixels alone.
- */
-const mostlyFixed = (s: number) => 4.5 + s * s;
-
-it('climbs a step at a time where time that does not scale hides the room', () => {
-  const { timing, add } = fake();
-  const detail = dynamicResolution.create(timing, { budget: 6, range: [0.3, 1] });
-  detail.scale = 0.3;
-  const cost = mostlyFixed;
-  const scales = run(detail, add, 1000, cost);
-
-  const steps = moves(scales);
-  expect(steps.map((i) => scales[i])).toEqual([
-    0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8,
-  ]);
-  expect(cost(scales.at(-1)!)).toBeLessThan(6);
+    const steps = moves(scales);
+    expect(steps.map((i) => scales[i])).toEqual(climbed);
+    expect(steps[1] - steps[0]).toBeGreaterThanOrEqual(60);
+    expect(cost(scales.at(-1)!)).toBeLessThan(6);
+  }
 });
 
 it('rides out noise and spikes, trying the step above less and less often', () => {
@@ -132,14 +113,37 @@ it('rides out noise and spikes, trying the step above less and less often', () =
   expect(scales.at(-1)).toBe(0.7);
 });
 
-it('keeps its scale while no timings arrive, as without timestamp-query', () => {
-  const { timing } = fake();
-  const detail = dynamicResolution.create(timing, { budget: 6 });
-  expect(detail.scale).toBe(1);
-  detail.scale = 0.6;
+/** The scale after updates `intervals` milliseconds apart, without a sample. */
+const scaleAfter = (available: boolean, options: object, ...intervals: number[]) => {
+  let clock = 0;
+  const timing = { ...fake().timing, available };
+  const detail = dynamicResolution.create(timing, { budget: 12, now: () => clock, ...options });
+  intervals.forEach((ms, i) => {
+    clock += ms;
+    detail.update(at(i));
+  });
+  return detail.scale;
+};
 
-  for (let i = 0; i < 1000; i++) detail.update(at(i));
-  expect(detail.scale).toBe(0.6);
+const every = (ms: number, count = 10) => Array<number>(count).fill(ms);
+
+it('judges the frame interval only with a fallback and without timestamps', () => {
+  const fallback = { fallback: 'frameInterval' };
+  expect(scaleAfter(true, fallback, ...every(33))).toBe(1);
+  expect(scaleAfter(false, {}, ...every(33))).toBe(1);
+  expect(scaleAfter(false, fallback, ...every(33))).toBeLessThan(1);
+  // A budget below the display's interval, spikes and pauses cost nothing, and it climbs back
+  const spiky = every(1000 / 60, 180).map((ms, i) => (i % 20 === 0 ? 80 : ms));
+  expect(scaleAfter(false, fallback, ...spiky, ...every(1000))).toBe(1);
+  expect(scaleAfter(false, fallback, ...every(33), ...every(1000 / 60, 700))).toBe(1);
+
+  // A policy judges nine samples at its scale, clamped to the range
+  const choose = vi.fn(() => 0.2);
+  expect(scaleAfter(false, { ...fallback, choose }, ...every(16, 18))).toBe(0.5);
+  const sample = { scale: 1, ms: 16, budget: 20, interval: 16, source: 'frameInterval' };
+  expect(choose.mock.calls).toEqual([[sample]]);
+  choose.mockReturnValue(Number.NaN);
+  expect(() => scaleAfter(false, { ...fallback, choose }, ...every(16))).toThrow('must be finite');
 });
 
 it('ignores samples of frames drawn before a scale is set', () => {
@@ -273,17 +277,15 @@ it('clamps a scale set by hand to its range', () => {
 
 it('rejects a budget or range it cannot follow', () => {
   const { timing } = fake();
-
-  expect(() => dynamicResolution.create(timing, { budget: 0 })).toThrow('budget must be');
-  expect(() => dynamicResolution.create(timing, { budget: Infinity })).toThrow('budget must be');
-  expect(() => dynamicResolution.create(timing, { budget: 6, range: [0, 1] })).toThrow(
-    'range must',
-  );
-  expect(() => dynamicResolution.create(timing, { budget: 6, range: [0.8, 0.5] })).toThrow(
-    'range must',
-  );
+  for (const budget of [0, Infinity]) {
+    expect(() => dynamicResolution.create(timing, { budget })).toThrow('budget must be');
+  }
   // A target set's resolution caps at 1
-  expect(() => dynamicResolution.create(timing, { budget: 6, range: [0.5, 1.5] })).toThrow(
-    'range must',
-  );
+  for (const range of [
+    [0, 1],
+    [0.8, 0.5],
+    [0.5, 1.5],
+  ] as const) {
+    expect(() => dynamicResolution.create(timing, { budget: 6, range })).toThrow('range must');
+  }
 });

@@ -157,6 +157,8 @@ A compute pass has one pair of timestamps, which can hide a slow dispatch among 
 
 Splitting drains the GPU between dispatches, so a split frame takes longer than the frame it splits. The panel splits only every eighth frame and the next capture. It times the other frames whole, and divides each pass's time between its dispatches by their shares in the latest split frames. The graph's total comes from whole frames only.
 
+The panel matches a compute pass by its encoder's debug groups, its label and the pipelines it dispatches in order. A pass can move or skip a frame. Two pipelines with the same name still count as different pipelines. Passes that match in all three are told apart by their order in the frame. Until the panel sees a matching split, it shows the pass whole.
+
 Debug groups name a step that spans several passes or dispatches. Push them on the encoder or on a pass, through `root.unwrap` for TypeGPU objects:
 
 ```ts

@@ -137,9 +137,17 @@ frames.create(root, (frame) => {
 - **Fixed costs** Time that doesn't scale with pixels, such as a final pass at full size, makes a step down too small, and the next median steps again.
 - **Overruns** A scale that ran over budget stays out of reach of steps up for 10 seconds. Running over again within twice that doubles it, up to 40 seconds.
 - **Overriding** Setting `scale` overrides it, as a detail slider does, and the next `update` measures from there. Skip `update` to hold the scale.
-- **No timestamps** Without `timestamp-query`, no samples arrive and the scale stays at the top of `range`. Set `scale` after `create` to a scale a slow device can draw.
+- **No timestamps** Without `timestamp-query`, the scale stays where you set it unless you opt into a fallback.
 
 </Rules>
+
+### Without GPU timings
+
+Set `fallback: 'frameInterval'` to measure the time between calls to `update` when `timing.available` is false. Both `gpu.frame` and individual timers report the device's support for timestamps. A device with timestamps waits for GPU samples even during warm-up.
+
+The interval includes CPU work and the wait for the display, even if you pass a single timer. At 60 Hz a frame takes about 16.7 ms even when the GPU finishes in 12 ms. The fallback uses the larger of your budget and 1.25 times the estimated display interval, about 20.8 ms at 60 Hz. It ignores gaps over 250 ms. If you cap the loop at 30 frames per second, allow for that interval in your budget.
+
+To set your own policy, pass `choose`. It receives a new median after nine samples at the current scale and on each new sample until the scale changes. Return `scale` to hold it. Use `source` to distinguish GPU time (`'gpu'`) from elapsed time (`'frameInterval'`).
 
 ## Other timers
 

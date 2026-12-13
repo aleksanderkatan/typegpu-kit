@@ -23,7 +23,8 @@ const { root, log, bytes } = recordingRoot();
 <Rules>
 
 - **`shaders`** The WGSL of every shader module, in creation order.
-- **`events`** `begin-compute`, `dispatch`, `end-compute`, `begin-render`, `draw`, `copy-buffer`, `submit` and more.
+- **`shadersOf?.(label)`** The WGSL of the pipelines with that label, each text once, in creation order. A label with no pipelines gives an empty array.
+- **`events`** `begin-compute`, `dispatch`, `end-compute`, `begin-render`, `draw`, `copy-buffer`, `copy-buffer-to-texture`, `submit` and more.
 - **`state`** `set-pipeline` and `set-bind-group` for each `setPipeline` and `setBindGroup` a pass receives, in order. A draw with the same pipeline as the draw before it adds none.
 - **`writes`** Every `queue.writeBuffer`, in order, with its buffer, offset and size in bytes.
 - **Counts** `buffers`, `textures`, `views`, `bindGroups`, `samplers`, `querySets` and `pipelines`: how many of each the device created, and `counts()` all seven at once. `submissions`: the queue submissions.
@@ -32,9 +33,11 @@ const { root, log, bytes } = recordingRoot();
 - **`bytes(buffer)`** A TypeGPU buffer's or `GPUBuffer`'s contents after the queue writes and the copies and clears submitted so far. It returns the bytes themselves, so a test can write into them what a kernel would have, such as a counter.
 - **First use** TypeGPU makes GPU objects the first time something uses them, so the counts grow when a module first records, not when you create it.
 - **Features** `recordingRoot({ features: ['timestamp-query'] })` reports device features, for code that branches on them.
-- **Errors** Resolution errors, including missing fills, throw as usual. The recording device also throws immediately for errors a GPU reports later. These include missing usage flags, writes or copies out of bounds of either side or not aligned to 4 bytes, a buffer from another device, a second pending `mapAsync`, submitting with an open pass and submitting a destroyed buffer.
+- **Errors** Resolution errors, including missing fills, throw as usual. The recording device also throws immediately for errors a GPU reports later. These include missing usage flags, writes or buffer-to-buffer copies out of bounds of either side or not aligned to 4 bytes, a buffer from another device, a second pending `mapAsync`, submitting with an open pass and submitting a destroyed buffer.
 
 </Rules>
+
+For `copyBufferToTexture`, the device checks that both resources belong to it, have the required copy usages and are alive at submission. It records the copy without checking the texel layout or storing pixels.
 
 ## A test
 

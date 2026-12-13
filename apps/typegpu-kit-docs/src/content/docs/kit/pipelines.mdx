@@ -20,6 +20,7 @@ A pipeline compiles at first use. That frame waits while TypeGPU resolves WGSL a
 Use `pipelines.compile` to warm up before the frame loop. It yields to the page between batches so a loading screen can keep drawing:
 
 ```ts twoslash
+declare const root: import('typegpu').TgpuRoot;
 declare function createField(): { initAsync(): Promise<void> };
 declare function createFinal(): { initAsync(): Promise<void> };
 declare const castle: { ready: Promise<void> };
@@ -32,6 +33,7 @@ const final = createFinal();
 await Promise.all([
   castle.ready, // the model's files
   pipelines.compile([field, final], {
+    limits: root.device.limits,
     onProgress: (fraction) => (bar.value = fraction),
   }),
 ]);
@@ -58,10 +60,12 @@ WebKit builds Metal state at the first draw or dispatch even after async compila
 
 WebGPU guarantees each shader stage 8 storage buffers, 12 uniform buffers, 16 textures, 16 samplers and 4 storage textures. A binding counts in every stage its layout entry is visible to, whether or not that stage reads it. TypeGPU shows a resource in the automatic group only to the stages that read it. An entry of a `tgpu.bindGroupLayout`, such as a [shared layout](/kit/bindings/)'s, is visible to every stage that can use it unless it sets `visibility`. A lit renderer adds up the camera, the lighting, its shadows and every lighting hook's resources.
 
-When a pipeline in `compile` fails while a stage is over its limit, the error lists that kind's bindings by name, which TypeGPU takes from each resource's label:
+A device can allow more. For example, a pipeline with 9 storage buffers in one stage can compile if you requested that limit when you created the device. Only the device decides whether compilation succeeds.
+
+Pass `{ limits: root.device.limits }` to `pipelines.compile` to explain failures against your device's limits. A module inherits them when its `initAsync` calls `compile` before awaiting. Without them, the error flags portability issues. In either case, `compile` inspects bindings only after a failure. If the bindings fit, you get the original error. Otherwise the error lists the bindings by name, which TypeGPU takes from each resource's label.
 
 ```txt
-The pipeline 'figure' binds more than WebGPU guarantees per stage:
+The pipeline 'figure' binds more than the given limits per stage:
 - vertex: 13 uniform buffers, over 12
 - fragment: 13 uniform buffers, over 12
 Its uniform buffers:
@@ -70,7 +74,7 @@ Its uniform buffers:
   …
 ```
 
-`pipelines.bindingsOf(pipeline)` reports the same bindings before and after compilation. Its `bindings` list each bind group layout entry with its group, binding, name, kind and the stages that count it. Its `over` lists each stage and resource kind over the limit. It counts entries the shader never reads, such as the other parts of a [shared layout](/kit/bindings/). An external texture counts as 4 textures, a sampler and a uniform buffer. Pass `{ limits: root.device.limits }` to compare with the device's own limits.
+`pipelines.bindingsOf(pipeline)` reports the same bindings before and after compilation. Its `bindings` list each bind group layout entry with its group, binding, name, kind and the stages that count it. Its `overPortable` lists each stage and resource kind over the WebGPU minimums. With `pipelines.bindingsOf(pipeline, { limits: root.device.limits })`, `over` lists only what exceeds the device limits. Without `limits`, both lists match. It counts entries the shader never reads, such as the other parts of a [shared layout](/kit/bindings/). An external texture counts as 4 textures, a sampler and a uniform buffer.
 
 To make room:
 

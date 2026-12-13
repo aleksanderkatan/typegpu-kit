@@ -78,6 +78,11 @@ export interface CompileOptions {
    * resolves its WGSL on the calling thread. `compile` then yields to the event loop. Default 8.
    */
   readonly budget?: number;
+  /**
+   * Sets what the error of a pipeline that fails compares its bindings with, such as
+   * `root.device.limits`, also in the calls its items start. Default as for `bindingsOf`.
+   */
+  readonly limits?: BindingsOptions['limits'];
   /** Limits how many pipelines compile at once. Default no limit. */
   readonly maxInFlight?: number;
   /**
@@ -131,7 +136,7 @@ function tally(items: readonly Warmable[], onProgress: CompileOptions['onProgres
         return;
       }
       (slot ? compiling.finally(() => release(slot)) : compiling).then(finish, (error: unknown) =>
-        fail(explained(item, error)),
+        fail(explained(item, error, limit?.limits)),
       );
     },
 
@@ -180,9 +185,10 @@ export async function compile(
   signal?.throwIfAborted();
   // A call that another call's item starts, such as a module's own, shares its limit unless lower
   const outer = currentLimit();
+  const limits = options.limits ?? outer?.limits;
   const limit: Limit | undefined =
-    maxInFlight < (outer?.max ?? Infinity)
-      ? { max: maxInFlight, outer, running: 0, waiting: [] }
+    options.limits || maxInFlight < (outer?.max ?? Infinity)
+      ? { max: maxInFlight, outer, limits, running: 0, waiting: [] }
       : outer;
   // Snapshot the list, so an item added after the call can't keep it waiting
   const items = [...('warmables' in from ? from.warmables : from)];
@@ -264,6 +270,8 @@ export interface Bindings {
   readonly bindings: readonly Binding[];
   /** Lists each stage and kind over its limit. Empty when the pipeline fits. */
   readonly over: readonly Overflow[];
+  /** Lists those over the limits WebGPU guarantees, which a device may raise. */
+  readonly overPortable: readonly Overflow[];
 }
 
 const STAGE_BITS = { vertex: 1, fragment: 2, compute: 4 } as const;
@@ -300,7 +308,7 @@ function entryOf(entry: TgpuLayoutEntry): [BindingKind, number] | undefined {
  * one, and the stages over their limits. WebGPU counts an entry in each stage its layout makes it
  * visible to, whether or not the stage's code reads it, so a shared layout's unread entries count
  * too. Use it to find what fills a stage; `compile` includes it in the error of a pipeline that
- * fails over the guaranteed limits.
+ * fails over its `limits`.
  *
  * @param pipeline a TypeGPU render or compute pipeline
  * @returns its bindings and the stages over their limits
@@ -333,17 +341,19 @@ export function bindingsOf(
       });
     }
   }
+  const overPortable = overflowing(bindings, pipelineStages);
   return {
     label: String(pipeline).replace(/^\w+:/, ''),
     bindings,
-    over: overflowing(bindings, pipelineStages, options.limits),
+    over: options.limits ? overflowing(bindings, pipelineStages, options.limits) : overPortable,
+    overPortable,
   };
 }
 
 /** Lists what fills each overflowing stage, for a failure message. */
-function describeOverflow({ label, bindings, over }: Bindings): string {
+function describeOverflow({ label, bindings, over }: Bindings, against: string): string {
   const lines = [
-    `The pipeline '${label}' binds more than WebGPU guarantees per stage:`,
+    `The pipeline '${label}' binds more than ${against} per stage:`,
     ...over.map(
       ({ stage, kind, count, limit }) => `- ${stage}: ${count} ${nouns[kind]}, over ${limit}`,
     ),
@@ -361,17 +371,18 @@ function describeOverflow({ label, bindings, over }: Bindings): string {
 }
 
 /** Names the bindings of a pipeline that failed over its stages' limits. */
-function explained(item: Warmable, error: unknown): unknown {
+function explained(item: Warmable, error: unknown, limits: BindingsOptions['limits']): unknown {
   if (!isPipeline(item)) return error;
   let report: Bindings;
   try {
-    report = bindingsOf(item);
+    report = bindingsOf(item, limits && { limits });
   } catch {
     return error;
   }
   if (report.over.length === 0) return error;
   const reason = error instanceof Error ? error.message : String(error);
-  return new Error(`${describeOverflow(report)}\nThe device reported: ${reason}`, {
+  const against = limits ? 'the given limits' : 'WebGPU guarantees';
+  return new Error(`${describeOverflow(report, against)}\nThe device reported: ${reason}`, {
     cause: error,
   });
 }

@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GpuCommand } from '../../src/debug/instrument.ts';
 import type { Access, GpuResource } from '../../src/debug/metadata.ts';
-import { createRecorder, nameAt, perFrame } from '../../src/debug/recorder.ts';
+import {
+  createBreakdown,
+  createRecorder,
+  nameAt,
+  passKeys,
+  perFrame,
+  type TimedCommand,
+} from '../../src/debug/recorder.ts';
 
 const resource = (id: number, label: string): GpuResource => ({ id, kind: 'buffer', label });
 
@@ -15,6 +22,7 @@ function command(name: string, uses: [GpuResource, Access][] = [], ms?: number):
     pass: undefined,
     split: false,
     pipelines: [name],
+    sequence: `${name.replaceAll(' + ', ' ')} `,
     wgsl: [],
     calls: 1,
     uses: uses.map(([used, access]) => ({ resource: used, access })),
@@ -311,22 +319,27 @@ describe('recorder', () => {
     const recorder = createRecorder();
     let passes = 0;
     // Each split frame's dispatches take longer than the whole pass: splitting drains the GPU
-    // between them
+    // between them. The last is too short to time. Whole frames start with a pass split ones lack
     const frame = (time: number) => {
       recorder.frameStarted(time);
       const pass = ++passes;
       if (recorder.splitComputePasses()) {
-        const dispatches = ['fill', 'blur'].map((name) => ({
+        const dispatches = ['fill', 'blur', 'clear'].map((name) => ({
           ...command(name),
           pass,
           split: true,
         }));
         recorder.submitted(dispatches);
-        recorder.timed([...stamp(dispatches[0], 0, 1), ...stamp(dispatches[1], 1, 4)]);
+        recorder.timed([
+          ...stamp(dispatches[0], 0, 1),
+          ...stamp(dispatches[1], 1, 4),
+          ...stamp(dispatches[2], 4, 4),
+        ]);
       } else {
-        const whole = { ...command('fill + blur'), pipelines: ['fill', 'blur'], pass };
-        recorder.submitted([whole]);
-        recorder.timed(stamp(whole, 0, 2));
+        const whole = { ...command('fill + blur + clear'), pass };
+        const extra = { ...command('blur + fill + clear'), pass: ++passes };
+        recorder.submitted([extra, whole]);
+        recorder.timed([...stamp(extra, 0, 1), ...stamp(whole, 1, 3)]);
       }
     };
 
@@ -337,9 +350,10 @@ describe('recorder', () => {
 
     const [before, after] = recorder.bars();
     expect(before?.frames).toEqual({ gpu: 9, cpu: 10 });
-    expect(before?.segments.gpu[0]).toEqual({ name: 'fill + blur', ms: 14, calls: 7 });
+    expect(before?.segments.gpu[1]).toEqual({ name: 'fill + blur + clear', ms: 14, calls: 7 });
     expect(after?.frames).toEqual({ gpu: 5, cpu: 6 });
     expect(perFrame([after!], 'gpu')).toEqual([
+      { name: 'blur + fill + clear', ms: 1, calls: 1 },
       { name: 'fill', ms: 0.5, calls: 1 },
       { name: 'blur', ms: 1.5, calls: 1 },
     ]);
@@ -348,6 +362,29 @@ describe('recorder', () => {
     expect(recorder.detail()).toBe('pass');
     recorder.frameStarted(210);
     expect(recorder.splitComputePasses()).toBe(false);
+  });
+
+  it('divides passes alike in label and pipelines by their debug groups and turn', () => {
+    const breakdown = createBreakdown('dispatch');
+    const split = ['water', 'cloth', 'cloth'].flatMap((name, pass) =>
+      ['a', 'b'].map((step) => ({
+        ...(command(step, [], 1) as TimedCommand),
+        group: 'simulate',
+        groups: [name, step],
+        encoderGroups: [name],
+        pass,
+        split: true,
+      })),
+    );
+    breakdown.learn(split, [1, 3, 3, 1, 1, 3], passKeys(split));
+
+    // The next frame skips the water
+    const pass = { ...command('a + b'), label: 'simulate', groups: ['cloth'] };
+    const whole = [3, 4].map((number) => ({ ...pass, pass: number }));
+    const keys = passKeys(whole);
+    const shares: number[] = [];
+    for (const each of whole) breakdown.divide(each, keys.get(each), 4, (_, ms) => shares.push(ms));
+    expect(shares).toEqual([3, 1, 1, 3]);
   });
 
   it('names dispatches by their debug groups per group, and by their pipeline elsewhere', () => {

@@ -20,7 +20,9 @@ import type { FixedSize, Surface } from './targets.ts';
 export interface RecordingLog {
   /** Stores the WGSL of every shader module in creation order. */
   readonly shaders: string[];
-  /** Lists pass, draw, dispatch and submit calls in recording order. */
+  /** Returns the WGSL of the pipelines with this label, each text once, in creation order. */
+  readonly shadersOf?: (label: string) => string[];
+  /** Lists pass, draw, dispatch, copy and submit calls in recording order. */
   readonly events: string[];
   /**
    * Lists the `setPipeline` and `setBindGroup` calls that passes receive, as `set-pipeline` and
@@ -248,7 +250,8 @@ function fit(what: string, buffer: MockBuffer, offset: number, size: number) {
  * Creates a recording WebGPU test double under a TypeGPU root. TypeGPU resolves shaders to WGSL.
  * The double keeps the WGSL and records commands without compiling or executing shaders. Use it to
  * check resources, pipelines and recording order without a GPU. Queue writes take effect, and
- * submitted buffer copies and clears update bytes, so tests can check uploads and readbacks.
+ * submitted buffer copies and clears update bytes, so tests can check uploads and readbacks. A
+ * copy into a texture checks both resources but not the texel layout, and keeps no pixels.
  *
  * Throws for invalid mapping usage, copies and writes out of bounds of either side or unaligned,
  * buffers from another device, missing resource usage flags, writes to destroyed buffers, and
@@ -267,8 +270,11 @@ export function recordingRoot(options: RecordingOptions = {}): RecordingRoot {
 
   const living = new Set<Destroyable>();
 
+  const shadersOf = new Map<string, Set<string>>();
+
   const log: RecordingLog = {
     shaders: [],
+    shadersOf: (label) => [...(shadersOf.get(label) ?? [])],
     events: [],
     state: [],
     writes: [],
@@ -358,14 +364,20 @@ export function recordingRoot(options: RecordingOptions = {}): RecordingRoot {
     };
   };
 
-  const compile = () => {
+  type Descriptor = Partial<GPURenderPipelineDescriptor & GPUComputePipelineDescriptor>;
+  const compile = ({ label = '', compute, vertex, fragment }: Descriptor) => {
+    const codes = shadersOf.get(label) ?? new Set();
+    shadersOf.set(label, codes);
+    for (const stage of [compute, vertex, fragment]) {
+      if (stage) codes.add((stage.module as unknown as GPUShaderModuleDescriptor).code);
+    }
     log.pipelines += 1;
     return { getBindGroupLayout: () => ({}) };
   };
 
-  const block = () => {
+  const block = (descriptor: Descriptor) => {
     log.blocking += 1;
-    return compile();
+    return compile(descriptor);
   };
 
   const device = {
@@ -596,15 +608,15 @@ export function recordingRoot(options: RecordingOptions = {}): RecordingRoot {
     createBindGroupLayout: (descriptor: unknown) => descriptor,
     createPipelineLayout: (descriptor: unknown) => descriptor,
 
-    createShaderModule(descriptor: GPUShaderModuleDescriptor) {
-      log.shaders.push(descriptor.code);
-      return { getCompilationInfo: async () => ({ messages: [] }) };
+    createShaderModule({ code }: GPUShaderModuleDescriptor) {
+      log.shaders.push(code);
+      return { code, getCompilationInfo: async () => ({ messages: [] }) };
     },
 
     createComputePipeline: block,
-    createComputePipelineAsync: async () => compile(),
+    createComputePipelineAsync: async (descriptor: Descriptor) => compile(descriptor),
     createRenderPipeline: block,
-    createRenderPipelineAsync: async () => compile(),
+    createRenderPipelineAsync: async (descriptor: Descriptor) => compile(descriptor),
 
     createRenderBundleEncoder() {
       const bundle: Bundle = { events: [], state: [], used: new Set() };
@@ -697,6 +709,16 @@ export function recordingRoot(options: RecordingOptions = {}): RecordingRoot {
               destinationOffset,
             ),
           );
+        },
+
+        copyBufferToTexture(source: GPUTexelCopyBufferInfo, destination: GPUTexelCopyTextureInfo) {
+          const buffer = bufferOf(source.buffer);
+          const texture = resourceOf(destination.texture);
+          if (!texture) throw new Error('The texture does not belong to this recording root.');
+          need(buffer, 'COPY_SRC', BUFFER);
+          need(texture, 'COPY_DST', TEXTURE);
+          use(buffer, texture);
+          log.events.push('copy-buffer-to-texture');
         },
 
         copyTextureToTexture: event('copy-texture'),

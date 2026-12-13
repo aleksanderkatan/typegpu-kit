@@ -7,7 +7,7 @@ import {
   formatMs,
   isTimed,
   ownTimes,
-  passIndices,
+  passKeys,
   type Segment,
   type TimedCommand,
   untimedLine,
@@ -194,7 +194,7 @@ export async function measure(
     await instrumentation.drive(split.hooks, { interval, warmup: 0, duration: splitDuration });
     await split.settled();
     timeFrames(split.frames).forEach(({ frame, timed, own }, i) => {
-      breakdown.learn(timed, own, passIndices(frame.commands), 1 / (i + 1));
+      breakdown.learn(timed, own, passKeys(frame.commands), 1 / (i + 1));
     });
   }
 
@@ -204,8 +204,8 @@ export async function measure(
   const add = (name: string, ms: number, calls: number) =>
     addSegment(parts, name, ms / timings.length, calls / timings.length);
   for (const { frame, timed, own } of timings) {
-    const indices = passIndices(frame.commands);
-    timed.forEach((command, i) => breakdown.divide(command, indices.get(command), own[i], add));
+    const keys = passKeys(frame.commands);
+    timed.forEach((command, i) => breakdown.divide(command, keys.get(command), own[i], add));
   }
   parts.sort((a, b) => b.ms - a.ms);
 

@@ -58,8 +58,8 @@ export interface Options {
   /**
    * Returns sampled scene depth without stencil, or `null` for a picture drawn without depth.
    * Motion then follows the nearest surrounding surface to avoid smearing moving edges over the
-   * background. `record` reads it on every call. Unused without `motion` or `camera`. With `null`,
-   * motion is read at each pixel.
+   * background. With `null`, motion is read at each pixel. `record` reads depth on every call
+   * when you supply `motion`, `camera` or `disocclusion`.
    * @cpu
    */
   readonly depth: (() => Depth) | null;
@@ -90,11 +90,28 @@ export interface Options {
   /**
    * Returns a texture the size of the source whose red channel, from 0 to 1, takes away history
    * at each pixel, for translucent, dithered or particle drawings that write no motion of their
-   * own. 0 accumulates as usual; values above 0.9 count as 0.9, so history never drops out.
-   * `record` reads it on every call. Default none.
+   * own, or `'alpha'` to read the source's alpha. 0 accumulates as usual; values above 0.9 count
+   * as 0.9, so history never drops out. `record` reads it on every call. Default none.
    * @cpu
    */
-  readonly reactive?: () => FloatTexture;
+  readonly reactive?: (() => FloatTexture) | 'alpha';
+  /**
+   * Sets the format of both histories. `'auto'` takes `'rg11b10ufloat'`, half the size, on a
+   * device with `'rg11b10ufloat-renderable'` and without `disocclusion`. Default `'rgba16float'`.
+   */
+  readonly history?: 'auto' | 'rgba16float' | 'rg11b10ufloat';
+  /** Measures colour spread over nine pixels, or a `'cross'` of five. Default `'box'`. */
+  readonly clamp?: 'box' | 'cross';
+  /** Adds this share of local contrast, within the range of nearby colours. Default 0. */
+  readonly sharpen?: number;
+  /** Caps RGB at this positive value and zeroes negative and nonfinite channels. Default off. */
+  readonly sanitize?: number;
+  /**
+   * Rejects history whose normalized depth lies further than this outside the range of depths
+   * around the pixel, as the preceding camera saw them. Requires `depth`, and keeps it in the
+   * alpha of `output`. Default off.
+   */
+  readonly disocclusion?: number;
   /** Sets initial values over `defaults`. Default `defaults`, with blend 0.1 and spread 1. */
   readonly settings?: Partial<d.InferInput<typeof Settings>>;
 }
@@ -111,10 +128,12 @@ export interface Taa extends Rendered, Disposable {
    * covers, 18 at 1.5 times per side. Supply this as `jitter` in `passes.create`.
    */
   readonly jitter: (position: d.v4f) => d.v4f;
+  /** Removes the current jitter from a screen UV with y increasing downwards. */
+  readonly unjitter: (uv: d.v2f) => d.v2f;
   /** Holds the current clip-space offset used by `jitter`, for custom jitter shaders. */
   readonly offset: TgpuUniform<d.Vec2f>;
   /**
-   * Provides the antialiased image in `rgba16float` for the final pass `source`. It is the
+   * Provides the antialiased image, its alpha 1 or the depth `disocclusion` keeps. It is the
    * history texture written by the last `record`, alternating between two textures, or the source
    * while disabled. Its size is `size`, else the source's, and changes to it replace both
    * textures. Consumer `memo` instances keep a bind group per texture.
@@ -250,9 +269,6 @@ const Gathered = d.struct({
   /** The sum of colours weighted by Lanczos-2, and of the weights. */
   color: d.vec3f,
   weight: d.f32,
-  /** The least and greatest colours around it, to bound the filter's ringing. */
-  low: d.vec3f,
-  high: d.vec3f,
 });
 
 const toYCoCg = (color: d.v3f) => {
@@ -297,7 +313,8 @@ const lanczos = (x: number) => {
  * written into one from the other, the settings, the region and whether to blend, the jitter and
  * its sequence, a group each for the frames that read either history with the source and
  * `motion`, one for `depth` and one for `reactive`
- * @binds 1 uniform: `jitter`, this frame's offset
+ * @requires rg11b10ufloat-renderable option `history: 'rg11b10ufloat'` needs it
+ * @binds 1 uniform: `jitter` and `unjitter`, this frame's offset
  * @records `record` after the passes that draw the source and the motion, before what reads
  * `output`.
  * @param options.source this frame's picture, drawn through `jitter`, read at every `record`
@@ -312,10 +329,33 @@ export function create(root: TgpuRoot, options: Options): Taa {
   const source = sourceOf(options);
   const moving = moved !== undefined;
   const reprojected = depth !== null && view !== undefined;
-  const dilated = depth !== null && (moving || reprojected);
+  const rejecting = options.disocclusion !== undefined;
+  const dilated = depth !== null && (moving || reprojected || rejecting);
   const pictures = moving ? movingLayout : layout;
   const upscaled = options.size !== undefined;
-  const responsive = options.reactive !== undefined;
+  const { reactive, sharpen = 0, sanitize = LARGEST, disocclusion = 0 } = options;
+  const mask = reactive === 'alpha' ? undefined : reactive;
+  const cross = options.clamp === 'cross';
+  const count = cross ? 5 : 9;
+  const sanitized = options.sanitize !== undefined;
+  for (const [name, value] of Object.entries({ sharpen, disocclusion })) {
+    if (!(value >= 0 && value < Infinity)) {
+      throw new RangeError(`TAA \`${name}\` must be finite and at least 0, got ${value}.`);
+    }
+  }
+  if (!(sanitize > 0)) throw new RangeError(`TAA \`sanitize\` must be above 0, got ${sanitize}.`);
+  if (rejecting && !depth) throw new Error('TAA `disocclusion` needs `depth`.');
+  const packable = !rejecting && root.device.features.has('rg11b10ufloat-renderable');
+  const packed = options.history === 'rg11b10ufloat' || (options.history === 'auto' && packable);
+  if (packed && !packable) {
+    throw new Error(
+      "TAA 'rg11b10ufloat' history needs 'rg11b10ufloat-renderable' and no `disocclusion`.",
+    );
+  }
+  const format = packed ? 'rg11b10ufloat' : 'rgba16float';
+  const most = d.vec3f(Math.min(sanitize, LARGEST));
+  // The largest values of 11 bits, and of blue's 10
+  const limit = packed ? std.min(most, d.vec3f(65024, 65024, 64512)) : most;
 
   const full: SizeSource = {
     get width() {
@@ -337,8 +377,8 @@ export function create(root: TgpuRoot, options: Options): Taa {
   };
 
   const screen = targets.create(root, options.size ?? taken, {
-    even: { format: 'rgba16float', sampled: true },
-    odd: { format: 'rgba16float', sampled: true },
+    even: { format, sampled: true },
+    odd: { format, sampled: true },
   });
   const offsets = offsetsOf(upscaled ? MOST : COUNT);
   const settings = root.createUniform(Settings, { ...defaults, ...options.settings });
@@ -351,6 +391,11 @@ export function create(root: TgpuRoot, options: Options): Taa {
   const jitter = (position: d.v4f) => {
     'use gpu';
     return position + d.vec4f(offset.$ * position.w, 0, 0);
+  };
+
+  const unjitter = (uv: d.v2f) => {
+    'use gpu';
+    return uv - offset.$ * d.vec2f(0.5, -0.5);
   };
 
   const tap = (x: number, y: number) => {
@@ -423,8 +468,6 @@ export function create(root: TgpuRoot, options: Options): Taa {
       shift: offset.$ * d.vec2f(0.5, -0.5) * part,
       color: d.vec3f(),
       weight: 0,
-      low: d.vec3f(LARGEST),
-      high: d.vec3f(-LARGEST),
     });
     return d.vec2i(here);
   };
@@ -437,8 +480,21 @@ export function create(root: TgpuRoot, options: Options): Taa {
     const w = lanczos(apart.x) * lanczos(apart.y);
     gathered.$.color += color * w;
     gathered.$.weight += w;
-    gathered.$.low = std.min(gathered.$.low, color);
-    gathered.$.high = std.max(gathered.$.high, color);
+  };
+
+  /** Turns a resolved colour to the RGB that history stores. */
+  const stored = (color: d.v3f) => {
+    'use gpu';
+    const rgb = fromYCoCg(color);
+    if (packed || sanitized) return std.min(rgb, limit);
+    return rgb;
+  };
+
+  const clean = (rgb: d.v3f) => {
+    'use gpu';
+    // As integers, negative and nonfinite values all lie above the finite positive ones
+    const finite = std.lt(std.bitcast(d.vec3f, d.vec3u)(rgb), d.vec3u(0x7f800000));
+    return std.min(std.select(d.vec3f(), rgb, finite), limit);
   };
 
   const fragment = tgpu.fragmentFn({
@@ -456,29 +512,59 @@ export function create(root: TgpuRoot, options: Options): Taa {
     let squares = d.vec3f();
     let nearest = d.f32(cameras.farDepth());
     let nearestAt = d.vec2i(pixel);
+    let low = d.vec3f(LARGEST);
+    let high = d.vec3f(-LARGEST);
+    let reaction = d.f32(0);
+    let deep = d.f32(1);
+    let depths = d.vec2f(1, 0);
     for (const y of tgpu.unroll(NEAR)) {
       for (const x of tgpu.unroll(NEAR)) {
-        const at = std.clamp(pixel + d.vec2i(x, y), d.vec2i(), last);
-        const color = toYCoCg(std.textureLoad(pictures.$.source, at, 0).xyz);
-        if (x === 0 && y === 0) current = d.vec3f(color);
-        sum += color;
-        squares += color * color;
-        if (upscaled) gather(at, color);
-        if (dilated) {
-          const z = std.textureLoad(depthLayout.$.depth, at, 0);
-          if (cameras.reversed.$ ? z > nearest : z < nearest) {
-            nearest = z;
-            nearestAt = d.vec2i(at);
+        if (upscaled || !cross || x === 0 || y === 0) {
+          const at = std.clamp(pixel + d.vec2i(x, y), d.vec2i(), last);
+          const texel = std.textureLoad(pictures.$.source, at, 0);
+          const rgb = sanitized ? clean(texel.xyz) : texel.xyz;
+          const color = toYCoCg(rgb);
+          if (x === 0 && y === 0) {
+            current = d.vec3f(color);
+            reaction = texel.w;
+          }
+          if (!cross || x === 0 || y === 0) {
+            sum += color;
+            squares += color * color;
+          }
+          // A YCoCg box reaches colours outside the RGB range nearby, so sharpen within RGB
+          if (sharpen > 0) {
+            low = std.min(low, rgb);
+            high = std.max(high, rgb);
+          } else if (upscaled) {
+            low = std.min(low, color);
+            high = std.max(high, color);
+          }
+          if (upscaled) gather(at, color);
+          if (dilated) {
+            const z = std.textureLoad(depthLayout.$.depth, at, 0);
+            if (rejecting) {
+              if (x === 0 && y === 0) deep = z;
+              depths = d.vec2f(std.min(depths.x, z), std.max(depths.y, z));
+            }
+            if (cameras.reversed.$ ? z > nearest : z < nearest) {
+              nearest = z;
+              nearestAt = d.vec2i(at);
+            }
           }
         }
       }
     }
 
-    if (upscaled) {
-      const filtered = gathered.$.color / std.max(gathered.$.weight, 0.0001);
-      current = std.clamp(filtered, gathered.$.low, gathered.$.high);
+    const mean = sum / count;
+    if (upscaled) current = gathered.$.color / std.max(gathered.$.weight, 0.0001);
+    // Bound the filter's ringing and the sharpening
+    if (sharpen > 0) {
+      const sharpened = fromYCoCg(current + (current - mean) * sharpen);
+      current = toYCoCg(std.clamp(sharpened, low, high));
+    } else if (upscaled) {
+      current = std.clamp(current, low, high);
     }
-    if (state.$.valid === 0) return d.vec4f(fromYCoCg(current), 1);
 
     let travelled = d.vec2f();
     if (moving) {
@@ -490,18 +576,28 @@ export function create(root: TgpuRoot, options: Options): Taa {
     } else if (reprojected) {
       travelled = cameraMotion(d.vec2f(nearestAt) + 0.5, nearest);
     }
-    let before = position.xy + travelled * part;
-    let outside = before.x < 0 || before.y < 0 || before.x > part.x || before.y > part.y;
-    if (upscaled) {
-      const size = part * gathered.$.ratio;
-      before = position.xy + travelled * size;
-      outside = before.x < 0 || before.y < 0 || before.x > size.x || before.y > size.y;
+    let size = d.vec2f(part);
+    if (upscaled) size = part * gathered.$.ratio;
+    const before = position.xy + travelled * size;
+    let lost = state.$.valid === 0 || before.x < 0 || before.y < 0;
+    lost = lost || before.x > size.x || before.y > size.y;
+    if (rejecting) {
+      // Jitter puts either side of an edge at the centre, so accept any depth between those around
+      if (reprojected) {
+        const least = clipBefore(surfaceAt(d.vec2f(pixel) + 0.5, depths.x));
+        const greatest = clipBefore(surfaceAt(d.vec2f(pixel) + 0.5, depths.y));
+        depths = d.vec2f(least.z / least.w, greatest.z / greatest.w);
+        lost = lost || least.w <= 0 || greatest.w <= 0;
+      }
+      const at = d.vec2i(std.min(before, size - 0.5));
+      const kept = std.textureLoad(pictures.$.history, at, 0).w;
+      lost = lost || kept < std.min(depths.x, depths.y) - disocclusion;
+      lost = lost || kept > std.max(depths.x, depths.y) + disocclusion;
     }
-    if (outside) return d.vec4f(fromYCoCg(current), 1);
+    if (lost) return d.vec4f(stored(current), deep);
 
-    const mean = sum / 9;
     let extent = std.max(
-      std.sqrt(std.max(squares / 9 - mean * mean, d.vec3f())) * settings.$.spread,
+      std.sqrt(std.max(squares / count - mean * mean, d.vec3f())) * settings.$.spread,
       d.vec3f(0.0001),
     );
     // History between source pixels holds detail that no one frame shows, gathered over many
@@ -536,10 +632,9 @@ export function create(root: TgpuRoot, options: Options): Taa {
     let now = settings.$.blend / (1 + std.max(current.x, 0));
     let then = (1 - settings.$.blend) / (1 + std.max(previous.x, 0));
     if (upscaled) now *= std.mix(1, std.saturate(gathered.$.weight), held);
-    if (responsive) {
-      then *= 1 - std.clamp(std.textureLoad(reactiveLayout.$.reactive, pixel, 0).x, 0, RESPONSIVE);
-    }
-    return d.vec4f(fromYCoCg((current * now + previous * then) / (now + then)), 1);
+    if (mask !== undefined) reaction = std.textureLoad(reactiveLayout.$.reactive, pixel, 0).x;
+    if (reactive !== undefined) then *= 1 - std.clamp(reaction, 0, RESPONSIVE);
+    return d.vec4f(stored((current * now + previous * then) / (now + then)), deep);
   });
 
   const viewed = view ? root.pipe(view.inject()) : root;
@@ -549,7 +644,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
     .createRenderPipeline({
       vertex: common.fullScreenTriangle,
       fragment,
-      targets: { format: 'rgba16float' },
+      targets: { format },
     })
     .$name('taa');
 
@@ -586,7 +681,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
     return held;
   });
   const boundTo = (read: FloatTexture) =>
-    bound(pictured(latest, moved?.(), read), dilated ? depth?.() : undefined, options.reactive?.());
+    bound(pictured(latest, moved?.(), read), dilated ? depth?.() : undefined, mask?.());
   const into = passInto();
 
   let enabled = true;
@@ -635,6 +730,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
   return {
     settings,
     jitter,
+    unjitter,
     offset,
 
     get output() {

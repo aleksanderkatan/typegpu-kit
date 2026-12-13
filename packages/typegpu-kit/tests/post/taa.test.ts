@@ -5,8 +5,15 @@ import { describe, expect, it } from 'vitest';
 import { taa } from '../../src/index.ts';
 import { stagesOf } from '../stages.ts';
 
-function setup(options: { depth?: boolean; still?: boolean } = {}) {
-  const recording = recordingRoot();
+function setup(
+  options: {
+    depth?: boolean;
+    still?: boolean;
+    features?: string[];
+    resolve?: Partial<taa.Options>;
+  } = {},
+) {
+  const recording = recordingRoot({ features: options.features ?? [] });
   const { root } = recording;
   const size = { width: 64, height: 32 };
   const screen = targets.create(root, size, {
@@ -18,6 +25,7 @@ function setup(options: { depth?: boolean; still?: boolean } = {}) {
     source: () => screen.textures.hdr,
     ...(!options.still && { motion: () => screen.textures.motion }),
     depth: options.depth ? () => screen.textures.depth : null,
+    ...options.resolve,
   });
   const frame = () => {
     const encoder = root.createCommandEncoder();
@@ -76,17 +84,56 @@ describe('taa', () => {
     expect(recording.log.writes.length).toBe(writes);
   });
 
+  it('reads only the textures and pixels its options need', async () => {
+    const size = { width: 96, height: 48 };
+    const still = { still: true, depth: true };
+    // How often each shader declares a colour texture and loads the source and the depth
+    for (const [options, reads] of [
+      [{}, [3, 9, 0]],
+      [still, [2, 9, 0]],
+      [{ ...still, resolve: { disocclusion: 0 } }, [2, 9, 9]],
+      [{ resolve: { clamp: 'cross', reactive: 'alpha' } }, [3, 5, 0]],
+      [{ resolve: { clamp: 'cross', size } }, [3, 9, 0]],
+    ] as const) {
+      const { recording, aa } = setup(options);
+      await aa.initAsync();
+      const wgsl = recording.log.shaders.at(-1)!;
+      const patterns = [/texture_2d<f32>/g, /textureLoad\(source/g, /textureLoad\(depth/g];
+      expect(patterns.map((pattern) => wgsl.match(pattern)?.length ?? 0)).toEqual(reads);
+    }
+  });
+
+  it('packs history only where the device can and alpha is free, and rejects bad options', () => {
+    const features = ['rg11b10ufloat-renderable'];
+    const auto = { history: 'auto' } as const;
+    const packed = { history: 'rg11b10ufloat' } as const;
+    const disocclusion = 0;
+    for (const [options, format] of [
+      [{ features }, 'rgba16float'],
+      [{ resolve: auto }, 'rgba16float'],
+      [{ features, resolve: auto }, 'rg11b10ufloat'],
+      [{ features, resolve: packed }, 'rg11b10ufloat'],
+      [{ features, depth: true, resolve: { ...auto, disocclusion } }, 'rgba16float'],
+    ] as const) {
+      expect(setup(options).aa.output.props.format).toBe(format);
+    }
+    for (const [options, message] of [
+      [{ resolve: packed }, /rg11b10ufloat-renderable/],
+      [{ features, depth: true, resolve: { ...packed, disocclusion } }, /no `disocclusion`/],
+      [{ resolve: { disocclusion } }, /needs `depth`/],
+      [{ depth: true, resolve: { disocclusion: -1 } }, /`disocclusion` must/],
+      [{ resolve: { sharpen: NaN } }, /`sharpen` must/],
+      [{ resolve: { sanitize: 0 } }, /`sanitize` must/],
+    ] as const) {
+      expect(() => setup(options)).toThrow(message);
+    }
+  });
+
   it('finishes a warmup it is destroyed during', async () => {
     const { aa } = setup();
     const ready = aa.initAsync();
     aa.destroy();
     await ready;
-  });
-
-  it('reads no depth without one', async () => {
-    const { recording, aa } = setup();
-    await aa.initAsync();
-    expect(recording.log.shaders.at(-1)).not.toContain('texture_depth_2d');
   });
 
   it('resolves at `size` from a region of the source, keeping history as the region changes and taking more jitter phases', async () => {
@@ -160,15 +207,6 @@ describe('taa', () => {
     // Off, it hands back the source in its own region
     aa.enable(false);
     expect([aa.output, aa.region]).toEqual([screen.textures.hdr, screen.regions.hdr]);
-  });
-
-  it('reads no motion without one, and no depth without motion or a camera', async () => {
-    const { recording, aa } = setup({ depth: true, still: true });
-    await aa.initAsync();
-    const wgsl = recording.log.shaders.at(-1)!;
-    // The source and the history only
-    expect(wgsl.match(/texture_2d<f32>/g)).toHaveLength(2);
-    expect(wgsl).not.toContain('texture_depth_2d');
   });
 
   it('blends from the second frame on, starts over after a reset, a resize or turning on, and records nothing while off', () => {

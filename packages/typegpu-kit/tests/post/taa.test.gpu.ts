@@ -77,80 +77,34 @@ async function setup() {
 }
 
 /** The red channel of a row of an `rgba16float` SIZE × SIZE texture. */
-async function row(root: TgpuRoot, texture: GPUTexture, y: number) {
-  const bytesPerRow = SIZE * 8;
-  const buffer = root.device.createBuffer({
-    size: bytesPerRow * SIZE,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-  });
-  const encoder = root.device.createCommandEncoder();
-  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [SIZE, SIZE]);
-  root.device.queue.submit([encoder.finish()]);
-  await buffer.mapAsync(GPUMapMode.READ);
-  const halves = new Float16Array(buffer.getMappedRange().slice(0));
-  buffer.destroy();
-  return Array.from({ length: SIZE }, (_, x) => halves[(y * SIZE + x) * 4]);
-}
+const row = async (root: TgpuRoot, texture: GPUTexture, y: number) =>
+  (await reds(root, texture, SIZE, SIZE))[y]!;
 
-it('never resolves to a negative channel, even from a source that holds one', async () => {
-  const root = await gpuRoot();
-  const screen = targets.create(
-    root,
-    { width: SIZE, height: SIZE },
-    { hdr: { format: 'rgba16float', sampled: true } },
-  );
-  const aa = taa.create(root, { source: () => screen.textures.hdr, depth: null });
-  await aa.initAsync();
-  const loop = frames.create(root, (frame) => {
-    frame.encoder
-      .beginRenderPass({ colorAttachments: { view: screen.views.hdr, clearValue: [-1, 2, -1, 1] } })
-      .end();
-    aa.record(frame);
-  });
-
-  // The first frame passes the source through; later ones clamp history to the box around it
-  for (const count of [1, 4]) {
-    for (let i = 0; i < count; i++) loop.run(0);
-    expect(await row(root, root.unwrap(aa.output), 16)).toEqual(Array<number>(SIZE).fill(0));
-  }
-  root.destroy();
-});
-
-it('settles an edge between two pixels on a share of each, where one frame shows all or none', async () => {
+it('settles an edge on a share of each pixel and follows a moving rectangle without a trail', async () => {
   const { root, aa, placed, frame } = await setup();
-  placed.write(d.vec2f(clipX(10.3), 1));
-
-  aa.enable(false);
-  frame();
-  const hard = await row(root, root.unwrap(aa.output), 16);
-  aa.enable(true);
-  for (let i = 0; i < 48; i++) frame();
-  const soft = await row(root, root.unwrap(aa.output), 16);
+  const shown = () => row(root, root.unwrap(aa.output), 16);
 
   // The edge crosses pixel 10 three tenths in, so seven tenths of it are white.
-  expect([hard[9], hard[10], hard[11]]).toEqual([0, 1, 1]);
-  expect(soft[10]).toBeGreaterThan(0.4);
-  expect(soft[10]).toBeLessThan(0.95);
-  expect(soft[5]).toBeCloseTo(0, 2);
-  expect(soft[20]).toBeCloseTo(1, 2);
-  root.destroy();
-});
+  placed.write(d.vec2f(clipX(10.3), 1));
+  aa.enable(false);
+  frame();
+  expect((await shown()).slice(9, 12)).toEqual([0, 1, 1]);
+  aa.enable(true);
+  for (let i = 0; i < 12; i++) frame();
+  closeTo(await shown(), [...Array<number>(10).fill(0), 0.630859375, ...Array<number>(21).fill(1)]);
 
-it('follows a moving rectangle, leaving no trail behind it', async () => {
-  const { root, aa, placed, frame } = await setup();
-
-  // Eight pixels wide, moving right a pixel a frame.
+  // Eight pixels wide, moving right 0.7 pixels a frame, printed by the first resolve
   for (let i = 0; i < 16; i++) {
-    placed.write(d.vec2f(clipX(4 + i), clipX(12 + i)));
+    placed.write(d.vec2f(clipX(4 + i * 0.7), clipX(12 + i * 0.7)));
     frame();
   }
-  const seen = await row(root, root.unwrap(aa.output), 16);
-
-  // It now covers pixels 19 to 26; three pixels behind it is what it left.
-  expect(seen[23]).toBeGreaterThan(0.95);
-  expect(seen[16]).toBeLessThan(0.05);
-  expect(seen[30]).toBeLessThan(0.05);
-  root.destroy();
+  closeTo(
+    await shown(),
+    [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0498046875, 0.49462890625, 0.99951171875, 1, 1, 1, 1,
+      1, 0.93408203125, 0.41357421875, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+  );
 });
 
 // A rectangle standing still in the world, x from 0 to 2.5, that writes no motion, under a camera
@@ -227,7 +181,7 @@ async function panning(withCamera: boolean, withMotion = true, reversed = false)
   return seen;
 }
 
-it('moves what writes no motion as the camera moves it, from its depth', async () => {
+it('moves what writes no motion as the camera moves it, from its depth, reversed or not', async () => {
   const followed = await panning(true);
   const stuck = await panning(false);
   const motionless = await panning(true, false);
@@ -241,18 +195,14 @@ it('moves what writes no motion as the camera moves it, from its depth', async (
   expect(stuck[22]).toBeLessThan(0.7);
   // A TAA given no motion moves every pixel with the camera.
   expect(motionless).toEqual(followed);
+
+  const reversed = await panning(true, true, true);
+  expect(reversed.slice(15, 23).every((shade) => shade > 0.95)).toBe(true);
+  expect(Math.max(reversed[14]!, reversed[23]!)).toBeLessThan(0.05);
 });
 
-it('follows the nearer surface around each pixel under reversed depth', async () => {
-  const followed = await panning(true, true, true);
-
-  expect(followed.slice(15, 23).every((shade) => shade > 0.95)).toBe(true);
-  expect(followed[14]).toBeLessThan(0.05);
-  expect(followed[23]).toBeLessThan(0.05);
-});
-
-/** The red channel of the top-left `width` × `height` texels of an `rgba16float` texture. */
-async function reds(root: TgpuRoot, texture: GPUTexture, width: number, height: number) {
+/** A channel, red by default, of the top-left texels of an `rgba16float` texture. */
+async function reds(root: TgpuRoot, texture: GPUTexture, width: number, height: number, i = 0) {
   const bytesPerRow = Math.ceil((texture.width * 8) / 256) * 256;
   const buffer = root.device.createBuffer({
     size: bytesPerRow * texture.height,
@@ -268,7 +218,7 @@ async function reds(root: TgpuRoot, texture: GPUTexture, width: number, height: 
   const halves = new Float16Array(buffer.getMappedRange().slice(0));
   buffer.destroy();
   return Array.from({ length: height }, (_row, y) =>
-    Array.from({ length: width }, (_column, x) => halves[(y * bytesPerRow) / 2 + x * 4]!),
+    Array.from({ length: width }, (_column, x) => halves[(y * bytesPerRow) / 2 + x * 4 + i]!),
   );
 }
 
@@ -335,12 +285,13 @@ const rings = (texel: d.Infer<typeof Texel>) => {
 
 /**
  * Draws the rings into an `hdr` target of `side` pixels, or the `resolution` of it, and resolves
- * them `frames` times, at `size` if given, or shows one frame as drawn for none.
+ * them `frames` times, at `size` if given, or shows one frame as drawn for none. `traced` jitters
+ * the rings' UV in place of the triangle.
  */
 async function ringsThrough(
   root: TgpuRoot,
   side: number,
-  options: { frames: number; resolution?: number; size?: SizeSource },
+  options: { frames: number; resolution?: number; size?: SizeSource; traced?: boolean },
 ) {
   const screen = targets.create(
     root,
@@ -354,11 +305,21 @@ async function ringsThrough(
     region: screen.regions.hdr,
     ...(options.size && { size: options.size }),
   });
-  const scene = passes.create(root, screen, { hdr: passes.color }, { jitter: aa.jitter });
+  const { traced = false } = options;
+  const scene = passes.create(
+    root,
+    screen,
+    { hdr: passes.color },
+    traced ? {} : { jitter: aa.jitter },
+  );
+  const trace = (texel: d.Infer<typeof Texel>) => {
+    'use gpu';
+    return rings(Texel({ position: texel.position, uv: aa.unjitter(texel.uv) }));
+  };
   const drawn = scene.add({
     Vertex: Texel,
     at: plate,
-    pixelOf: rings,
+    pixelOf: traced ? trace : rings,
     color: passes.shaded,
     draw: (pass) => pass.draw(3),
   });
@@ -390,94 +351,115 @@ it('resolves rings finer than a source pixel closer to the full picture than a s
     expect(rms(up, truth)).toBeLessThan(rms(stretch(resolved, OUTPUT, OUTPUT), truth));
     expect(rms(up, truth)).toBeLessThan(rms(stretch(drawn, OUTPUT, OUTPUT), truth));
   }
+
+  // Rays through `unjitter` see what jittered geometry shows
+  const geometry = await ringsThrough(root, OUTPUT, { frames: 3 });
+  const rays = await ringsThrough(root, OUTPUT, { frames: 3, traced: true });
+  expect(rms(rays, geometry)).toBeLessThan(0.002);
 });
 
-it('lets a changed pixel follow the current frame where `reactive` is high, and accumulates as before at 0', async () => {
-  const root = await gpuRoot();
-  const side = 16;
-  const picture = root
-    .createTexture({ size: [side, side], format: 'rgba16float' })
-    .$usage('sampled');
-  // Reactive on the right half only
-  const quick = root.createTexture({ size: [side, side], format: 'r8unorm' }).$usage('sampled');
-  root.device.queue.writeTexture(
-    { texture: root.unwrap(quick) },
-    Uint8Array.from({ length: side * side }, (_, i) => (i % side >= side / 2 ? 255 : 0)),
-    { bytesPerRow: side },
-    [side, side],
+it('applies each resolve option at the centre of a changed picture', async () => {
+  const root = await gpuRoot({ optionalFeatures: ['rg11b10ufloat-renderable'] });
+  const screen = targets.create(
+    root,
+    { width: 3, height: 3 },
+    {
+      hdr: { format: 'rgba16float', sampled: true },
+      mask: { format: 'r8unorm', sampled: true },
+      depth: { format: 'depth16unorm', sampled: true },
+    },
   );
-  const responsive = taa.create(root, {
-    source: () => picture,
-    depth: null,
-    reactive: () => quick,
-  });
-  const plain = taa.create(root, { source: () => picture, depth: null });
-
-  // A checkerboard, as dithering draws, whose neighbourhood spans black to white, so the colour
-  // clamp keeps any history; then the same board inverted
-  const board = (phase: number) =>
-    Float16Array.from({ length: side * side * 4 }, (_, i) => {
-      const texel = i >> 2;
-      return (i & 3) === 3 ? 1 : ((texel % side) + Math.floor(texel / side) + phase) % 2;
-    });
-  const show = (phase: number) => {
-    root.device.queue.writeTexture(
-      { texture: root.unwrap(picture) },
-      board(phase).buffer,
-      {
-        bytesPerRow: side * 8,
-      },
-      [side, side],
-    );
-    const encoder = root.createCommandEncoder();
-    responsive.record(encoder);
-    plain.record(encoder);
-    encoder.submit();
+  const camera = cameras.custom(root, { reversed: true });
+  const depth = () => screen.textures.depth;
+  type Shown = [shades: (number | number[])[], alpha?: number, z?: number, left?: number];
+  /**
+   * Resolves each picture in turn, `alpha` at its centre and in the mask, its depth `z` but `left`
+   * in the first column, and reads the centre's RGB.
+   */
+  const rgb = async (options: Partial<taa.Options>, ...pictures: Shown[]) => {
+    const aa = taa.create(root, { source: () => screen.textures.hdr, depth: null, ...options });
+    // Passes the last resolve through, in a format `reds` reads
+    const copy = taa.create(root, { source: aa, depth: null });
+    for (const [shades, alpha = 0, z = 0, left = z] of pictures) {
+      root.device.queue.writeTexture(
+        { texture: root.unwrap(screen.textures.hdr) },
+        Float16Array.from(
+          shades.flatMap((v, i) => [...(Array.isArray(v) ? v : [v, v, v]), i === 4 ? alpha : 0]),
+        ).buffer,
+        { bytesPerRow: 24 },
+        [3, 3],
+      );
+      root.device.queue.writeTexture(
+        { texture: root.unwrap(screen.textures.depth) },
+        Uint16Array.from([0, 1, 2, 3, 4, 5, 6, 7, 8], (i) => (i % 3 ? z : left) * 65535),
+        { bytesPerRow: 6 },
+        [3, 3],
+      );
+      // The eye moves with `z`, so the surface stands still in the world
+      const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      camera.write(new Float32Array(identity).fill(z, 14, 15), new Float32Array(identity));
+      const encoder = root.createCommandEncoder();
+      encoder
+        .beginRenderPass({
+          colorAttachments: { view: screen.views.mask, clearValue: [alpha, 0, 0, 0] },
+        })
+        .end();
+      aa.record(encoder);
+      copy.reset();
+      copy.record(encoder);
+      encoder.submit();
+    }
+    const output = root.unwrap(copy.output);
+    return Promise.all([0, 1, 2].map(async (i) => (await reds(root, output, 3, 3, i))[1]![1]!));
   };
+  const centre = async (...shown: Parameters<typeof rgb>) => (await rgb(...shown))[0]!;
+  const flat = Array<number>(9).fill(1);
+  const cornered = [1, 0, 1, 0, 0, 0, 1, 0, 1];
 
-  for (let i = 0; i < 40; i++) show(0);
-  for (let i = 0; i < 3; i++) show(1);
-  const quickly = await reds(root, root.unwrap(responsive.output), side, side);
-  const usually = await reds(root, root.unwrap(plain.output), side, side);
-
-  // Three frames after the change, the reactive half is close to the new board, and the other
-  // half has moved less than halfway, as it does without `reactive`
-  const off = (image: number[][], half: 0 | 1) =>
-    Math.max(
-      ...image.flatMap((line, y) =>
-        line.map((value, x) =>
-          Math.floor((x * 2) / side) === half ? Math.abs(value - ((x + y + 1) % 2)) : 0,
-        ),
-      ),
-    );
-  expect(quickly.map((line) => line.slice(0, side / 2))).toEqual(
-    usually.map((line) => line.slice(0, side / 2)),
-  );
-  expect(off(quickly, 1)).toBeLessThan(0.25);
-  expect(off(quickly, 0)).toBeGreaterThan(0.5);
-});
-
-it('resolves without `size` or `reactive` exactly as it did before they existed', async () => {
-  const { root, aa, placed, frame } = await setup();
-
-  // An edge settling, then a rectangle moving 0.7 pixels a frame, printed by the resolve before
-  // `size` and `reactive`
-  placed.write(d.vec2f(clipX(10.3), 1));
-  for (let i = 0; i < 12; i++) frame();
-  const settled = await row(root, root.unwrap(aa.output), 16);
-  for (let i = 0; i < 16; i++) {
-    placed.write(d.vec2f(clipX(4 + i * 0.7), clipX(12 + i * 0.7)));
-    frame();
+  expect(await centre({}, [flat], [cornered])).toBeGreaterThan(0.7);
+  expect(await centre({ clamp: 'cross' }, [flat], [cornered])).toBeCloseTo(0, 3);
+  for (const reactive of ['alpha', () => screen.textures.mask] as const) {
+    expect(await centre({ reactive }, [flat], [cornered, 0])).toBeGreaterThan(0.7);
+    expect(await centre({ reactive }, [flat], [cornered, 1])).toBeCloseTo(0.3, 1);
   }
-  const moving = await row(root, root.unwrap(aa.output), 16);
 
-  closeTo(settled, [...Array<number>(10).fill(0), 0.630859375, ...Array<number>(21).fill(1)]);
-  closeTo(
-    moving,
-    [
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0498046875, 0.49462890625, 0.99951171875, 1, 1, 1, 1,
-      1, 0.93408203125, 0.41357421875, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ],
-  );
-  root.destroy();
+  const sharp = { clamp: 'cross', sharpen: 1 } as const;
+  expect(await centre(sharp, [[0, 1, 0, 0, 0.5, 0, 0, 0, 0]])).toBeCloseTo(0.7, 3);
+  expect(await centre(sharp, [[0, 0, 0, 0, 1, 0, 0, 0, 0]])).toBe(1);
+  // Red beside magenta and black gains no blue, and no more red than either
+  const [red, magenta] = [
+    [1, 0, 0],
+    [1, 0, 1],
+  ];
+  expect(await rgb(sharp, [[0, magenta, 0, 0, red, 0, 0, 0, 0]])).toEqual(red);
+
+  // Negative channels end at 0 with or without a ceiling
+  expect(await centre({}, [flat], [Array<number>(9).fill(-1)])).toBe(0);
+  for (const value of [NaN, Infinity, -Infinity, -5, 9]) {
+    const broken: Shown = [[NaN, Infinity, -Infinity, 0, value, 4, 0, 1, 0]];
+    const seen = await centre({ sanitize: 4, settings: { spread: 4 } }, broken, broken);
+    expect(seen).toBeCloseTo(value === 9 ? 4 : 0, 2);
+  }
+  const packs = root.device.features.has('rg11b10ufloat-renderable');
+  const largest = packs ? [65024, 65024, 64512] : [65504, 65504, 65504];
+  expect(await rgb({ history: 'auto' }, [Array<number>(9).fill(65504)])).toEqual(largest);
+
+  // A surface at another depth than last frame's is new, unless the camera's move explains it
+  const moved: Shown[] = [
+    [flat, 0, 0.25],
+    [cornered, 0, 0.75],
+  ];
+  expect(await centre({ depth, disocclusion: 0.01 }, ...moved)).toBe(0);
+  expect(await centre({ depth, disocclusion: 0.01, camera }, ...moved)).toBeGreaterThan(0.7);
+  // Jitter that carries an edge across the centre keeps history from either side of it
+  const edge: Shown[] = [
+    [flat, 0, 0.25],
+    [cornered, 0, 0.75, 0.25],
+  ];
+  expect(await centre({ depth, disocclusion: 0.01 }, ...edge)).toBeGreaterThan(0.7);
+
+  const every = { ...sharp, reactive: 'alpha', depth, disocclusion: 0.01, sanitize: 8 } as const;
+  const steady: Shown = [Array<number>(9).fill(2), 0.5, 0.5];
+  const size = { width: 4, height: 4 };
+  expect(await centre({ ...every, size }, steady, steady, steady)).toBe(2);
 });

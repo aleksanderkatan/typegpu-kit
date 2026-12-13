@@ -76,7 +76,7 @@ final.record(frame, surface.view(frame));
 - **Unwritten pixels** Unwritten motion pixels retain the `taa.motion` clear value, and `taa.written(motion)` is false for them in a shader of yours. With `camera` and `depth`, the resolve reconstructs surface position from depth and applies camera motion. Otherwise those pixels stay fixed.
 - **Depth** `depth` is required. Pass `null` for a picture drawn without depth, such as a 2D game: the resolve then reads motion at each pixel, and pixels without motion stay in place.
 - **Without motion** Omit `motion` when no drawing's vertices move, as in the ray-marched [jelly slider](/examples/jelly-world/). The resolve then binds no motion texture, and the scene writes no motion target. With `camera` and `depth`, every pixel follows the camera. Without them, history stays at each pixel, which suits a still camera.
-- **Jitter** Jitter cycles through 8 subpixel offsets, or more [at `size`](#drawing-below-the-output-size). GPU copies advance it after each resolve without per-frame CPU writes. `aa.offset` holds the current clip-space offset for custom jitter shaders.
+- **Jitter** Jitter cycles through 8 subpixel offsets, or more [at `size`](#drawing-below-the-output-size). GPU copies advance it after each resolve without per-frame CPU writes. `aa.offset` holds the current clip-space offset for custom jitter shaders. In a full-screen shader, use `aa.unjitter(uv)` to trace a ray through the same sample as the jittered geometry. UV starts at the top left.
 - **The resolve** The resolve clamps previous colour within `spread` standard deviations of nearby current colours. It takes `blend` of the current frame and downweights bright values in both frames. With `depth`, each pixel uses motion from the nearest surrounding surface.
 - **Compiling** `await aa.initAsync()` compiles the resolve and binds both histories to the current source, so recording binds nothing new until a source or size changes.
 - **Resetting** Call `reset()` after a camera cut. Resizing, region changes and `enable(true)` also reset history. A frame that throws before it submits the resolve leaves history as it was.
@@ -147,6 +147,25 @@ const final = finish.create(root, { format: surface.format, source: aa });
 
 </Rules>
 
+## Choosing the resolve
+
+Choose these options when you create `aa`. They change the resolve shader or the two history textures. They add no passes.
+
+- **Fewer reads** At the drawn size, `clamp: 'cross'` reads the centre and its four direct neighbours. Diagonal details can flicker more. With `size`, the clamp still uses five colours, but reconstruction needs all nine.
+- **Soft detail** Set `sharpen` to add a share of the difference between the current colour and the neighbourhood average before blending. The resolve limits each RGB channel to the range of nearby colours.
+- **Bright outliers** Set `sanitize` to the brightest linear value you want to keep. The resolve replaces nonfinite and negative RGB channels with zero before measuring colour spread and caps the result again before storing it.
+- **Smaller history** Set `history: 'auto'` to halve history storage when you enable `'rg11b10ufloat-renderable'` on the device. It has no alpha, so `auto` keeps `rgba16float` with `disocclusion`. Its lower precision can show bands in smooth gradients when `blend` is low.
+
+## Newly visible surfaces
+
+When a foreground object moves away, its colour can linger on the background. Give `disocclusion` a threshold in normalized depth, such as `0.001`, and supply `depth`. The resolve compares the depth history holds at the previous UV with the range of depths around the pixel. History further than the threshold outside that range is discarded. An edge that jitter moves across a pixel stays within the range, so it keeps its antialiasing.
+
+With a camera, the resolve projects that range through the previous camera. Otherwise it expects the current depths. This works in either depth direction. Allow for half-precision rounding and for objects moving towards or away from the camera.
+
+Within a pixel of a depth edge, history can still mix colours from both surfaces, which the colour clamp limits.
+
+The resolve keeps depth in the alpha of history and `aa.output`. Write alpha 1 in the pass that draws `aa.output` to a canvas with premultiplied alpha. Reversed depth is 0 at the far plane, which would let the page show through the background.
+
 ## Translucent and dithered drawings
 
 Particles, additive glows and dithered fades change from frame to frame without motion that explains the change. Their surroundings vary too much for the colour clamp to reject old colours, so they leave trails. A `reactive` texture the size of the source sets how much history to drop at each pixel. Write it from the drawings that need it:
@@ -199,19 +218,21 @@ const flying = scene.add(sparks);
 - Write what changes, such as a particle's alpha, for soft edges.
 - Without `reactive`, the resolve binds and reads nothing more.
 
+If the source has a spare alpha channel, write the same values there and set `reactive: 'alpha'`. Clear alpha to zero where you want normal accumulation. The resolve reads the centre sample's alpha without binding another texture.
+
 ## What it's made of
 
-| Part                     |                                                                                                                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aa.settings`            | Blend and spread, a uniform.                                                                                                                                        |
-| `aa.jitter`, `aa.offset` | The `jitter` for `passes.create`, and this frame's offset in clip space, a uniform.                                                                                 |
-| `aa.output`, `aa.region` | Antialiased `rgba16float` image at `size` or the source's, and its region, or the source while off. Read each frame because output alternates between two textures. |
-| `aa.enabled`             | Whether `enable` last turned it on.                                                                                                                                 |
+| Part                     |                                                                                                                                                                                    |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aa.settings`            | Blend and spread, a uniform.                                                                                                                                                       |
+| `aa.jitter`, `aa.offset` | The `jitter` for `passes.create`, and this frame's offset in clip space, a uniform.                                                                                                |
+| `aa.output`, `aa.region` | Antialiased image in the chosen history format at `size` or the source's, and its region, or the source while off. Read each frame because output alternates between two textures. |
+| `aa.enabled`             | Whether `enable` last turned it on.                                                                                                                                                |
 
 ## Limits
 
 - The kit's model materials sample textures without a mip bias, so at `size` their textures stay as blurred as the drawn size.
-- TAA writes alpha 1, so it doesn't suit a canvas over a page.
+- While enabled, TAA returns alpha 1 or, with `disocclusion`, scene depth. It discards source opacity.
 - A renderer that leaves out motion, such as an additive glow, takes the motion of what is under it.
 - Moving instances, trails, text and skinned poses need their own motion to avoid dimming. Their default motion includes only the camera.
 - Lines thinner than one drawn pixel can lose most of their brightness, even while stationary.

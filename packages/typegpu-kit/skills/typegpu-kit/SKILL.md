@@ -33,6 +33,8 @@ Look up each feature here before writing it. Each line names its modules and a f
   - Darker sky light in corners, creases and where things meet: `ao`; [robot-arm](../../docs/examples/robot-arm/).
   - `ao` under an MSAA scene: it reads a single-sampled depth prepass you draw; [dominoes](../../docs/examples/dominoes/).
   - Smooth edges: `taa`; [survey-model](../../docs/examples/survey-model/).
+  - TAA with packed history, a five-tap clamp, sharpening or an HDR ceiling: [choosing the resolve](../../docs/kit/taa.md#choosing-the-resolve).
+  - TAA trails on newly visible surfaces or particles: `taa` with `disocclusion` or `reactive`, including source alpha; [newly visible surfaces](../../docs/kit/taa.md#newly-visible-surfaces).
   - Smooth edges for less work: `fxaa`; [robot-arm](../../docs/examples/robot-arm/).
   - Glow, tone and colour: `bloom`, `tone`, `finish` and its `grade`.
   - Light that adapts to the picture: `exposure`.

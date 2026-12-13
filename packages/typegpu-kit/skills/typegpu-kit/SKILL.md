@@ -21,7 +21,7 @@ Look up each feature here before writing it. Each line names its modules and a f
 
 - Start
   - A project, a scene on a page: [set up a project](../../docs/getting-started.md#setting-up-a-project), [host a scene](../../docs/kit/hosting.md).
-  - A scene on React Native: `useScene`, or `host` without React; [on React Native](../../docs/kit/hosting.md#on-react-native).
+  - A scene on React Native: `useScene`, or `host` without React. For a callback result, pass a worklet or use `on: 'js'`; [on React Native](../../docs/kit/hosting.md#on-react-native).
   - GPU work on a React Native worker, and values between runtimes: `runtimes`; [the runtime pieces](../../docs/kit/hosting.md#the-runtime-pieces).
   - A host of your own: `hosting`; [a host of your own](../../docs/kit/hosting.md#a-host-of-your-own).
   - A frame-rate cap, such as a 30/60/max setting: `maxRate` on `frames.animate` or a host; [running the loop](../../docs/kit/frames.md#running-the-loop).

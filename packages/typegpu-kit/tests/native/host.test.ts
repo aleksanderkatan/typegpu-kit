@@ -8,6 +8,8 @@ import * as fake from '../fake-worklets.ts';
 vi.mock('react-native-worklets', () => import('../fake-worklets.ts'));
 vi.mock('react-native-webgpu', () => ({ installWebGPU: vi.fn() }));
 
+const nativeRuntimes = await import('../../src/native/runtimes.ts');
+const worklets = await import('react-native-worklets');
 const { host } = await import('../../src/native/host.ts');
 const { recordingRoot } = await import('../../src/testing.ts');
 
@@ -21,6 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -107,40 +110,27 @@ it('hosts a scene on the JS thread, on animation frames', async () => {
   expect(context.unconfigure).toHaveBeenCalledOnce();
 });
 
-it('hosts a worklet scene on a worker, paced by the display, calling back on React Native', async () => {
-  const { options } = hosting('worker');
-  const called: number[] = [];
-  const onFrame = () => called.push(fake.currentRuntime());
-  const hosted = host(fake.worklet(counting), { onFrame }, options);
-
-  await fake.settle();
-  fake.display(0);
-  await fake.settle();
-  fake.display(16);
-  await fake.settle();
-
-  const ran = await Promise.all([hosted.run(({ scene }) => [...scene.runtimes]), fake.settle()]);
-  expect(ran[0]).toHaveLength(2);
-  expect(ran[0]).not.toContain(RN);
-  expect(called).toEqual([RN, RN]);
-});
-
 /** One display frame, and what it scheduled on every runtime. */
 async function display(milliseconds: number) {
   fake.display(milliseconds);
   await fake.settle();
 }
 
-it('asks the display for no frames while paused on a worker, and resumes at a dt of 0', async () => {
+it('paces a worker by the display, calls back on React Native, and asks for no frames while paused', async () => {
   const { options } = hosting('worker');
-  const dts: number[] = [];
-  const scene = fake.worklet((_root: TgpuRoot, surface: Surface) => ({
-    frame(frame: Frame) {
-      surface.view(frame);
-      dts.push(frame.dt);
-    },
-  }));
-  const hosted = host(scene, {}, options);
+  const ran: number[] = [];
+  const called: [runtime: number, dt: number][] = [];
+  const scene = fake.worklet(
+    (_root: TgpuRoot, surface: Surface, { onFrame }: { onFrame: (dt: number) => void }) => ({
+      frame(frame: Frame) {
+        surface.view(frame);
+        ran.push(fake.currentRuntime());
+        onFrame(frame.dt);
+      },
+    }),
+  );
+  const onFrame = (dt: number) => called.push([fake.currentRuntime(), dt]);
+  const hosted = host(scene, { onFrame }, options);
 
   await fake.settle();
   await display(0);
@@ -156,25 +146,49 @@ it('asks the display for no frames while paused on a worker, and resumes at a dt
   expect(fake.requestedFrames()).toBe(1);
   await display(1000);
   await display(1016);
-  expect(dts).toEqual([0, 0.016, 0, 0.016]);
+  expect(ran).toHaveLength(4);
+  expect(ran).not.toContain(RN);
+  expect(called).toEqual([0, 0.016, 0, 0.016].map((dt) => [RN, dt]));
 });
 
-it('shows the worklet to write when createScene is not one', () => {
-  const { options } = hosting('ui');
-
-  expect(() => host(counting, {}, options)).toThrow(
-    "createScene must be a worklet to run on the ui runtime. In a file where Worklets forwards imports, pass a wrapper: (root, surface, options) => { 'worklet'; return createScene(root, surface, options); }",
-  );
-});
-
-it('refuses a device that two threads cannot share before it starts the scene off the JS thread', () => {
+it('refuses a plain createScene, an unshareable device and failing options before it makes a worker', () => {
   const { options } = hosting('worker');
   const device = recordingRoot().root.device;
+  const failing = {
+    get onFrame(): never {
+      throw new Error('unreadable onFrame');
+    },
+  };
+  const worker = vi.spyOn(nativeRuntimes, 'worker');
 
+  expect(() => host(counting, {}, options)).toThrow(
+    "createScene must be a worklet to run on the worker runtime. In a file where Worklets forwards imports, pass a wrapper: (root, surface, options) => { 'worklet'; return createScene(root, surface, options); }",
+  );
   expect(() => host(fake.worklet(counting), {}, { ...options, device })).toThrow(
     "The device lacks implicit-device-synchronization, so two threads can't share it. Request the feature in requiredFeatures",
   );
+  expect(() => host(fake.worklet(counting), failing, options)).toThrow('unreadable onFrame');
+  expect(worker).not.toHaveBeenCalled();
   expect(() => host(counting, {}, { ...options, device, on: 'js' })).not.toThrow();
+});
+
+it.each([
+  ['scheduleOnUI', 'its own'],
+  ['scheduleOnRuntimeWithId', 'its own'],
+  ['scheduleOnRuntimeWithId', 'your'],
+] as const)('frees what it made when %s throws on %s worker', async (schedule, whose) => {
+  const worker = { ...nativeRuntimes.worker(), destroy: vi.fn() };
+  const { options } = hosting(whose === 'your' ? worker : 'worker');
+  vi.spyOn(nativeRuntimes, 'worker').mockReturnValue(worker);
+  vi.spyOn(worklets, schedule).mockImplementationOnce(() => {
+    throw new Error('schedule');
+  });
+
+  expect(() => host(fake.worklet(counting), {}, options)).toThrow('schedule');
+  await fake.settle();
+  await display(0);
+  expect(fake.requestedFrames()).toBe(0);
+  expect(worker.destroy).toHaveBeenCalledTimes(whose === 'your' ? 0 : 1);
 });
 
 it('stops its frames when the scene never gets ready, and reports it once', async () => {

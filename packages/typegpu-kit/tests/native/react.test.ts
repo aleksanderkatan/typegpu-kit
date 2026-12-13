@@ -55,7 +55,7 @@ afterEach(() => {
 
 interface SkyOptions {
   readonly label: string;
-  readonly onFrame?: (label: string) => void;
+  readonly onFrame?: (label: string) => unknown;
 }
 
 /** The label and runtime of each scene started. */
@@ -137,25 +137,40 @@ async function display(...times: number[]) {
   }
 }
 
-it('starts each host with the options of the render it starts in, and the latest functions', async () => {
-  const frames: string[] = [];
-  const { view, layout } = mountSky({
-    options: { label: 'first', onFrame: (label) => frames.push(`first render: ${label}`) },
-  });
+it.each(['js', 'worker'] as const)(
+  'starts each host on %s with its render’s options, and the latest functions, whose results reach JS scenes',
+  async (on) => {
+    const results: unknown[] = [];
+    const scene = fake.worklet((root: TgpuRoot, surface: Surface, options: SkyOptions) =>
+      sky(root, surface, {
+        ...options,
+        onFrame: (label) => results.push(options.onFrame?.(label)),
+      }),
+    );
+    const { view, layout } = mountSky(
+      { options: { label: 'first', onFrame: () => 1 }, settings: { on } },
+      recordingDevice(),
+      scene,
+    );
 
-  view.render({
-    options: { label: 'second', onFrame: (label) => frames.push(`second render: ${label}`) },
-  });
-  layout();
-  await fake.settle();
-  await display(0);
+    view.render({ options: { label: 'second', onFrame: () => 2 }, settings: { on } });
+    layout();
+    await fake.settle();
+    await display(0);
 
-  view.render({ options: { label: 'third' }, settings: { alphaMode: 'premultiplied' } });
-  await fake.settle();
+    const onFrame = vi.fn(() => 3);
+    view.render({ options: { label: 'latest', onFrame }, settings: { on } });
+    await display(16);
+    expect(onFrame.mock.calls).toEqual([['second']]);
+    expect(results).toEqual(on === 'js' ? [2, 3] : [undefined, undefined]);
+    expect(started).toHaveLength(1);
 
-  expect(started.map(({ label }) => label)).toEqual(['second', 'third']);
-  expect(frames).toEqual(['second render: second']);
-});
+    view.render({ options: { label: 'third' }, settings: { on, alphaMode: 'premultiplied' } });
+    await fake.settle();
+
+    expect(started.map(({ label }) => label)).toEqual(['second', 'third']);
+  },
+);
 
 it('resizes the running scene when maxPixelRatio changes', async () => {
   const options = { label: 'sky' };
@@ -228,24 +243,10 @@ it('stops frames while the app is in the background', async () => {
   expect(frames).toEqual(['sky', 'sky', 'sky']);
 });
 
-it('runs onFrame after each frame on the scene runtime', async () => {
+it('runs onFrame on the scene runtime after each frame, at most maxRate a second', async () => {
   const runtimes: number[] = [];
   const onFrame = fake.worklet(() => {
     runtimes.push(fake.currentRuntime());
-  });
-  const { layout } = mountSky({ options: { label: 'sky' }, settings: { onFrame } });
-  layout();
-  await fake.settle();
-  await display(0, 16);
-
-  const scene = started[0]!.runtime;
-  expect(runtimes).toEqual([scene, scene]);
-});
-
-it('caps the frame rate with maxRate', async () => {
-  let frames = 0;
-  const onFrame = fake.worklet(() => {
-    frames += 1;
   });
   const maxRate = fake.worklet(() => 30);
   const { layout } = mountSky({ options: { label: 'sky' }, settings: { onFrame, maxRate } });
@@ -253,7 +254,7 @@ it('caps the frame rate with maxRate', async () => {
   await fake.settle();
   await display(0, 16.7, 33.3, 50, 66.7);
 
-  expect(frames).toBe(3);
+  expect(runtimes).toEqual(Array(3).fill(started[0]!.runtime));
 });
 
 it.each([
@@ -298,30 +299,37 @@ it('reports a createScene that has to be a worklet as its error', async () => {
   expect(started).toHaveLength(0);
 });
 
-it('requests a device of its own with the optional features the adapter has', async () => {
-  const requested: GPUDeviceDescriptor[] = [];
-  const adapter = {
-    features: new Set(['implicit-device-synchronization', 'indirect-first-instance']),
+it('requests a device with the optional features the adapter has, and destroys it once the scene has let it go', async () => {
+  const device = recordingDevice();
+  const context = fakeContext();
+  const destroyed: boolean[] = [];
+  device.destroy = () => void destroyed.push(context.configured);
 
-    requestDevice: async (descriptor: GPUDeviceDescriptor) => {
-      requested.push(descriptor);
-      return recordingDevice();
-    },
-  };
+  const requestDevice = vi.fn(async () => device);
+  const features = new Set(['implicit-device-synchronization', 'indirect-first-instance']);
   vi.stubGlobal('navigator', {
-    gpu: { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => adapter },
+    gpu: {
+      getPreferredCanvasFormat: () => 'bgra8unorm',
+      requestAdapter: async () => ({ features, requestDevice }),
+    },
   });
 
   const settings = { optionalFeatures: ['indirect-first-instance', 'timestamp-query'] } as const;
   const view = mount(() => useScene(sky, { label: 'sky' }, settings), {});
-  view.current.canvas.ref.current = { getContext: () => fakeContext() } as unknown as CanvasRef;
+  view.current.canvas.ref.current = { getContext: () => context } as unknown as CanvasRef;
 
   const layoutEvent = { nativeEvent: { layout: { width: 100, height: 50 } } };
   view.current.canvas.onLayout(layoutEvent as LayoutChangeEvent);
   await fake.settle();
 
-  expect(requested).toEqual([{ requiredFeatures: ['indirect-first-instance'] }]);
+  expect(requestDevice.mock.calls).toEqual([[{ requiredFeatures: ['indirect-first-instance'] }]]);
   expect(started.map(({ label }) => label)).toEqual(['sky']);
+  expect(context.configured).toBe(true);
+
+  view.unmount();
+  await fake.settle();
+
+  expect(destroyed).toEqual([false]);
 });
 
 it('hosts the scene again only once the last host has let go of the canvas', async () => {
@@ -347,32 +355,6 @@ it('hosts the scene again only once the last host has let go of the canvas', asy
   expect(context.configured).toBe(true);
   expect(view.current.error).toBeUndefined();
   expect(frames).toEqual(['sky']);
-});
-
-it('destroys a device it requested once the scene has let it go', async () => {
-  const device = recordingDevice();
-  const context = fakeContext();
-  const destroyed: boolean[] = [];
-  device.destroy = () => void destroyed.push(context.configured);
-
-  const adapter = { features: new Set(), requestDevice: async () => device };
-  vi.stubGlobal('navigator', {
-    gpu: { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => adapter },
-  });
-  vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-  const view = mount(() => useScene(sky, { label: 'sky' }), {});
-  view.current.canvas.ref.current = { getContext: () => context } as unknown as CanvasRef;
-
-  const layoutEvent = { nativeEvent: { layout: { width: 100, height: 50 } } };
-  view.current.canvas.onLayout(layoutEvent as LayoutChangeEvent);
-  await fake.settle();
-  expect(context.configured).toBe(true);
-
-  view.unmount();
-  await fake.settle();
-
-  expect(destroyed).toEqual([false]);
 });
 
 it('starts no host on a device that fails while the last host lets go of the canvas', async () => {

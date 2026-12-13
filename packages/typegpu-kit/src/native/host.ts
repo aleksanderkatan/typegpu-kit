@@ -11,8 +11,8 @@
  * @kind platform
  * @platform native
  * @flat
- * @owns a root on the device it is given unless it was given a root, the canvas's configuration, a
- * worker runtime unless it is given one, the scene's stage and what its `attach` returned
+ * @owns a root on the device it is given unless it was given a root, the canvas's configuration, the
+ * worker and display relay it creates, the scene's stage and what its `attach` returned
  */
 
 import { installWebGPU } from 'react-native-webgpu';
@@ -79,11 +79,12 @@ export interface HostOptions<S extends Scene = Scene> extends BaseOptions<S, Can
 /**
  * Hosts a scene on the runtime selected by `on`, with display-linked frames. Top-level functions
  * in `options` that are not worklets run on the React Native JS thread with copied arguments, so
- * `onScore: setScore` works from a worker. Device errors reach only the JS thread: with `on: 'js'`
- * the host watches the device, and elsewhere you listen with `hosting.watch(device, onError)`, as
- * `useScene` does. Throws unless exactly one of `device` and `root` is given. Off the JS thread,
- * throws for a root, for a device without `implicit-device-synchronization`, and for `createScene`,
- * `maxRate`, `onFrame` or `attach` functions that are not worklets.
+ * `onScore: setScore` works from a worker. A scene that needs the result takes a worklet or runs
+ * with `on: 'js'`. Device errors reach only the JS thread: with `on: 'js'` the host watches the
+ * device, and elsewhere you listen with `hosting.watch(device, onError)`, as `useScene` does.
+ * Throws unless exactly one of `device` and `root` is given. Off the JS thread, throws for a root,
+ * for a device without `implicit-device-synchronization`, and for `createScene`, `maxRate`,
+ * `onFrame` or `attach` functions that are not worklets.
  *
  * @param createScene a worklet unless `on` is `'js'`, which calls the scene file's `createScene`
  * @param options the scene's third argument
@@ -105,9 +106,22 @@ export function host<Options, S extends Scene>(
     maxRate,
     onFrame,
     attach,
+    onError,
+    on = 'worker',
   } = hosting;
-  const { onError } = hosting;
-  const on = hosting.on ?? 'worker';
+  const { pixelRatio, maxPixelRatio, size, format, alphaMode, usage, colorSpace, toneMapping } =
+    hosting;
+  // The worklet copies these, so name each one and read it through any getter
+  const surfaceOptions = {
+    pixelRatio,
+    ...(maxPixelRatio === undefined ? {} : { maxPixelRatio }),
+    ...(size === undefined ? {} : { size }),
+    ...(format === undefined ? {} : { format }),
+    ...(alphaMode === undefined ? {} : { alphaMode }),
+    ...(usage === undefined ? {} : { usage }),
+    ...(colorSpace === undefined ? {} : { colorSpace }),
+    ...(toneMapping === undefined ? {} : { toneMapping }),
+  };
   const where = typeof on === 'string' ? `the ${on} runtime` : on.name;
 
   if (on !== 'js' && !isWorkletFunction(createScene)) {
@@ -138,16 +152,16 @@ export function host<Options, S extends Scene>(
     }
   }
 
+  const elsewhere = on !== 'js';
+  const sceneOptions = elsewhere ? crossing(options) : options;
   const made =
     on === 'worker'
       ? runtimes.worker({ name: createScene.name || 'TypeGPU Kit scene' })
       : undefined;
   const runtime = on === 'worker' ? made : placed(on);
-  const elsewhere = runtime !== undefined;
-  const sceneOptions = runtime ? crossing(options) : options;
   const vsync =
     schedule === undefined && (on === 'worker' || typeof on === 'object')
-      ? relay(runtime!)
+      ? orFree(() => relay(runtime!), made)
       : undefined;
   const frames = schedule ?? vsync;
   const report = onError
@@ -158,18 +172,6 @@ export function host<Options, S extends Scene>(
         'worklet';
         console.error(error);
       };
-  const { pixelRatio, maxPixelRatio, size, format, alphaMode, usage, colorSpace, toneMapping } =
-    hosting;
-  const surfaceOptions = {
-    pixelRatio,
-    ...(maxPixelRatio === undefined ? {} : { maxPixelRatio }),
-    ...(size === undefined ? {} : { size }),
-    ...(format === undefined ? {} : { format }),
-    ...(alphaMode === undefined ? {} : { alphaMode }),
-    ...(usage === undefined ? {} : { usage }),
-    ...(colorSpace === undefined ? {} : { colorSpace }),
-    ...(toneMapping === undefined ? {} : { toneMapping }),
-  };
   const staging = {
     ...(frames === undefined ? {} : { schedule: frames }),
     ...(maxRate ? { maxRate } : {}),
@@ -219,7 +221,11 @@ export function host<Options, S extends Scene>(
   };
 
   const owning = onError ? { onError } : {};
-  const owned = runtime ? runtimes.own(runtime, create, owning) : local(create, owning);
+  const owned = orFree(
+    () => (runtime ? runtimes.own(runtime, create, owning) : local(create, owning)),
+    vsync,
+    made,
+  );
   const { send } = owned;
 
   return {
@@ -245,6 +251,16 @@ export function host<Options, S extends Scene>(
       send(resumeStage, vsync);
     },
   };
+}
+
+/** Runs `start`, and destroys what was made before it if it throws. */
+function orFree<T>(start: () => T, ...made: ({ destroy(): void } | undefined)[]): T {
+  try {
+    return start();
+  } catch (error) {
+    const frees = made.map((each) => () => each?.destroy());
+    freeEach(frees, [error]);
+  }
 }
 
 function placed(on: Exclude<SceneRuntime, 'worker'>): runtimes.Runtime | undefined {

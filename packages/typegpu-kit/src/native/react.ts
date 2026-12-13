@@ -98,9 +98,9 @@ export interface SceneHandle<S extends Scene> {
 /**
  * Hosts a scene and returns props for its canvas. Reads `options` from the render that starts the
  * scene. Functions always call their versions from the latest render, so inline functions do not
- * restart the scene. Send changing values from an effect. For example, use `useEffect(() =>
- * send?.(setWeather, weather), [send, weather])` with `const send = scene?.send`. This also sends
- * the value when the scene restarts.
+ * restart the scene. A plain function returns its result only with `on: 'js'`. Send changing values
+ * from an effect, such as `useEffect(() => send?.(setWeather, weather), [send, weather])` with
+ * `const send = scene?.send`, which also sends the value when the scene restarts.
  *
  * @param createScene a worklet unless `on` is `'js'`
  * @param options the scene's third argument
@@ -306,7 +306,7 @@ function latestFunctions<Options extends object>(latest: { readonly current: Opt
 
     result[key] = (...args: unknown[]) => {
       const current = (latest.current as Record<string, unknown>)[key];
-      if (typeof current === 'function') current(...args);
+      if (typeof current === 'function') return current(...args);
     };
   }
 

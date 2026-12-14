@@ -1609,6 +1609,7 @@ function createSet<K extends SomeKind>(
       );
     }
     if (ranged && !cull) throw new Error('A renderer with from or to requires cull: true.');
+    if (settings.order && !cull) throw new Error('A renderer with order requires cull: true.');
     if (ranged && !viewer) {
       throw new Error('A renderer with from or to requires eye.');
     }
@@ -1687,6 +1688,7 @@ function createSet<K extends SomeKind>(
         meshOf: shaders.meshOf,
         seen: shaders.seen,
         active: into.active,
+        order: into.depthOnly ? undefined : settings.order,
       });
       lists.push(culling);
       culled.push({ culling, into });

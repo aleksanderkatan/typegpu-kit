@@ -14,16 +14,19 @@ import type { ExampleScene } from 'typegpu-kit-examples/contract';
 import { hexToRgb } from '@typegpu/color';
 
 const paneColors = [
-  hexToRgb("#3869E5"),
-  hexToRgb("#ED627E"),
-  hexToRgb("#734124"),
-  hexToRgb("#FFF774"),
-  hexToRgb("#355069"),
-  hexToRgb("#58F1FA"),
-  hexToRgb("#6E4A81"),
+  hexToRgb('#3869E5'),
+  hexToRgb('#ED627E'),
+  hexToRgb('#734124'),
+  hexToRgb('#FFF774'),
+  hexToRgb('#355069'),
+  hexToRgb('#58F1FA'),
+  hexToRgb('#6E4A81'),
 ] as const;
 
-const farFirst = tgpu.fn([d.u32], d.f32)((row) => {
+const farFirst = tgpu.fn(
+  [d.u32],
+  d.f32,
+)((row) => {
   'use gpu';
   return -std.distance(cameras.current.$.position, instances.Instance.position(row));
 });
@@ -39,10 +42,10 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
   const glassPane = pool.add(meshes.box({ width: 1, height: 1, depth: 0.05 }));
 
   // instances
-  const groundInstances = instances.create(root, pool, {capacity: 1});
+  const groundInstances = instances.create(root, pool, { capacity: 1 });
   groundInstances.add(ground, { position: [0, 0, 0], ...materials.matte(linear(0.1, 0.1, 0.1)) });
 
-  const glassPaneInstances = instances.create(root, pool, {capacity: 7});
+  const glassPaneInstances = instances.create(root, pool, { capacity: 7 });
   paneColors.forEach((color, i) => {
     const [width, height] = i % 2 === 0 ? [1, 2] : [2, 1];
     const z = (i - 3) * 0.5;
@@ -57,15 +60,21 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
 
   // scene
   const groundRenderer = groundInstances.renderer();
-  const unsortedRenderer = (glassPaneInstances.renderer({blend: 'translucent'}))
-  const sortedRenderer = (glassPaneInstances.renderer({blend: 'translucent', cull: true, order: farFirst}))
-  
+  const unsortedRenderer = glassPaneInstances.renderer({ blend: 'translucent' });
+  const sortedRenderer = glassPaneInstances.renderer({
+    blend: 'translucent',
+    cull: true,
+    order: farFirst,
+  });
+
   const light = lighting.create(root, { settings: { sunDirection: [0.4, 1, 0.3] } });
-  const stage = litStage(root, surface, {camera: { target: [0, 0, 0], distance: 6.7, pitch: 0.4, yaw: 0 },});
+  const stage = litStage(root, surface, {
+    camera: { target: [0, 0, 0], distance: 6.7, pitch: 0.4, yaw: 0 },
+  });
   const scene = stage.lit(light);
   const groundDrawing = scene.add(groundRenderer);
-  const unsortedDrawing = scene.add(unsortedRenderer)
-  const sortedDrawing = scene.add(sortedRenderer) 
+  const unsortedDrawing = scene.add(unsortedRenderer);
+  const sortedDrawing = scene.add(sortedRenderer);
 
   // frame
   let order: Order = 'sorted';
@@ -75,7 +84,7 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
     },
 
     frame(frame: Frame) {
-      stage.view.goal.yaw += frame.dt * Math.PI/8;
+      stage.view.goal.yaw += (frame.dt * Math.PI) / 8;
       stage.view.update(frame.dt);
 
       stage.screen.fit();
@@ -84,7 +93,7 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
 
       if (order === 'sorted') {
         const cullingPass = frame.encoder.beginComputePass();
-        sortedRenderer.cull(cullingPass)
+        sortedRenderer.cull(cullingPass);
         cullingPass.end();
       }
 
@@ -104,5 +113,5 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
       groundInstances.destroy();
       pool.destroy();
     },
-  }
+  };
 }

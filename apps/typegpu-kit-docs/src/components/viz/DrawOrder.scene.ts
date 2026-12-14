@@ -9,19 +9,18 @@ import {
 } from '@typegpu/kit';
 import { meshes } from '@typegpu/kit/geometry';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
-import { linear, litStage, SKY } from './stage.ts';
-import type { Scene } from '@typegpu/kit/hosting';
+import { linear, litStage } from './stage.ts';
 import type { ExampleScene } from 'typegpu-kit-examples/contract';
 import { hexToRgb } from '@typegpu/color';
 
-// TODO: celeste colors from hex
 const paneColors = [
-  // hexToRgb(),
-  d.vec3f(0.95, 0.3, 0.25),
-  d.vec3f(0.98, 0.75, 0.2),
-  d.vec3f(0.35, 0.85, 0.4),
-  d.vec3f(0.3, 0.6, 0.98),
-  d.vec3f(0.75, 0.4, 0.95),
+  hexToRgb("#3869E5"),
+  hexToRgb("#ED627E"),
+  hexToRgb("#734124"),
+  hexToRgb("#FFF774"),
+  hexToRgb("#355069"),
+  hexToRgb("#58F1FA"),
+  hexToRgb("#6E4A81"),
 ] as const;
 
 const farFirst = tgpu.fn([d.u32], d.f32)((row) => {
@@ -43,10 +42,10 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
   const groundInstances = instances.create(root, pool, {capacity: 1});
   groundInstances.add(ground, { position: [0, 0, 0], ...materials.matte(linear(0.1, 0.1, 0.1)) });
 
-  const glassPaneInstances = instances.create(root, pool, {capacity: 5});
+  const glassPaneInstances = instances.create(root, pool, {capacity: 7});
   paneColors.forEach((color, i) => {
     const [width, height] = i % 2 === 0 ? [1, 2] : [2, 1];
-    const z = (i - 2) * 0.5;
+    const z = (i - 3) * 0.5;
     const values = {
       position: [0, height / 2, z],
       scale: [width, height, 1],
@@ -76,7 +75,7 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
     },
 
     frame(frame: Frame) {
-      stage.view.goal.yaw += frame.dt * Math.PI/2; // TODO: replace with 8
+      stage.view.goal.yaw += frame.dt * Math.PI/8;
       stage.view.update(frame.dt);
 
       stage.screen.fit();
@@ -95,8 +94,15 @@ export async function createScene(root: TgpuRoot, surface: Surface): Promise<Dra
       pass.end();
 
       stage.present(frame);
-    }
+    },
 
-    // TODO: destroy
+    destroy() {
+      scene.destroy();
+      stage.destroy();
+      light.destroy();
+      glassPaneInstances.destroy();
+      groundInstances.destroy();
+      pool.destroy();
+    },
   }
 }
